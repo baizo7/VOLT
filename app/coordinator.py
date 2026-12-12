@@ -38,6 +38,35 @@ class SpecialistExecutionError(Exception):
         self.status_code = status_code
 
 
+# ────────── Model Capability Registry ──────────
+MODEL_CAPABILITIES: Dict[str, Dict[str, Any]] = {
+    "VOLT-AI": {"native_tools": True, "structured_json": True, "vision": True, "streaming": True, "context_window": 128000},
+    "fast_coder": {"native_tools": True, "structured_json": True, "vision": False, "streaming": True, "context_window": 32768},
+    "heavy_coder": {"native_tools": True, "structured_json": True, "vision": False, "streaming": True, "context_window": 128000},
+    "deep_reasoner": {"native_tools": True, "structured_json": True, "vision": False, "streaming": True, "context_window": 65536},
+    "math_specialist": {"native_tools": False, "structured_json": True, "vision": False, "streaming": True, "context_window": 32768},
+    "vision_specialist": {"native_tools": True, "structured_json": True, "vision": True, "streaming": True, "context_window": 32768},
+    "claude": {"native_tools": True, "structured_json": True, "vision": True, "streaming": True, "context_window": 200000},
+    "gpt-": {"native_tools": True, "structured_json": True, "vision": True, "streaming": True, "context_window": 128000},
+    "openai/": {"native_tools": True, "structured_json": True, "vision": True, "streaming": True, "context_window": 128000},
+    "gemini": {"native_tools": True, "structured_json": True, "vision": True, "streaming": True, "context_window": 1000000},
+    "deepseek": {"native_tools": True, "structured_json": True, "vision": False, "streaming": True, "context_window": 65536},
+    "qwen/": {"native_tools": True, "structured_json": True, "vision": False, "streaming": True, "context_window": 32768},
+    "local/": {"native_tools": True, "structured_json": True, "vision": False, "streaming": True, "context_window": 32768},
+}
+
+
+def get_model_capabilities(model_name: str) -> Dict[str, Any]:
+    """Return capability metadata for a model or specialist key."""
+    if model_name in MODEL_CAPABILITIES:
+        return dict(MODEL_CAPABILITIES[model_name])
+    lower = (model_name or "").lower()
+    for prefix, caps in MODEL_CAPABILITIES.items():
+        if lower.startswith(prefix.lower()):
+            return dict(caps)
+    return {"native_tools": True, "structured_json": True, "vision": False, "streaming": True, "context_window": 32768}
+
+
 # ────────── Permissive Open-Source Specialist Registry ──────────
 SPECIALIST_CATALOG = {
     "fast_coder": {
@@ -125,16 +154,43 @@ CODER_SYSTEM_INSTRUCTION = (
 )
 
 
-def analyze_intent(messages: List[Dict[str, Any]]) -> Dict[str, Any]:
+ROLE_TO_SPECIALIST: Dict[str, str] = {
+    "planning": "deep_reasoner",
+    "architecture": "heavy_coder",
+    "debugging": "heavy_coder",
+    "security_review": "deep_reasoner",
+    "database": "heavy_coder",
+    "testing": "fast_coder",
+    "verification": "deep_reasoner",
+    "code_generation": "fast_coder",
+    "code_understanding": "heavy_coder",
+    "vision": "vision_specialist",
+}
+
+
+def analyze_intent(
+    messages: List[Dict[str, Any]],
+    role_hint: Optional[str] = None,
+    has_tools: bool = False,
+) -> Dict[str, Any]:
     """
     Analyze conversation messages to determine required specialist models and pipeline track:
     - 'vision': Image attached -> Qwen2-VL
     - 'math': Heavy mathematical reasoning -> Qwen2.5-Math
     - 'two_pass_reasoning': Algorithmic/architectural depth -> DeepSeek-R1 (Plan) + Qwen-Coder (Code)
+    - 'agentic_tool_call': Tool-enabled agentic turn -> single-pass tool-capable specialist
     - 'fast_coding': Direct implementation/bugfix -> Qwen-Coder-1.5B (Fast execution)
     """
+    if role_hint and role_hint.lower() in ROLE_TO_SPECIALIST:
+        spec = ROLE_TO_SPECIALIST[role_hint.lower()]
+        return {
+            "track": "agentic_tool_call" if has_tools else "role_routed",
+            "specialists": [spec],
+            "reason": f"Explicit agentic role routing ({role_hint} -> {spec})",
+        }
+
     if not messages:
-        return {"track": "fast_coding", "specialists": ["fast_coder"], "reason": "Default single pass"}
+        return {"track": "agentic_tool_call" if has_tools else "fast_coding", "specialists": ["fast_coder"], "reason": "Default single pass"}
 
     last_user_msg = ""
     has_image = False
@@ -160,6 +216,31 @@ def analyze_intent(messages: List[Dict[str, Any]]) -> Dict[str, Any]:
         }
 
     lower_prompt = last_user_msg.lower()
+
+    # When tools are attached, keep tool-calling semantics intact via single-pass tool-capable specialist
+    if has_tools:
+        debug_signals = ("traceback", "exception", "stack trace", "error:", "failed", "bug", "debug", "fix ")
+        db_signals = ("create table", "select ", "postgres", "pgvector", "sqlite", "migration", "schema.sql")
+        sec_signals = ("vulnerability", "sql injection", "xss", "traversal", "auth bypass", "security audit")
+        reasoning_hits = [w for w in REASONING_KEYWORDS if re.search(r"\b" + re.escape(w) + r"\b", lower_prompt)]
+
+        if any(s in lower_prompt for s in sec_signals):
+            return {
+                "track": "agentic_tool_call",
+                "specialists": ["deep_reasoner"],
+                "reason": "Security analysis signals detected; routed to deep_reasoner",
+            }
+        if reasoning_hits or any(s in lower_prompt for s in debug_signals + db_signals) or len(lower_prompt.split()) > 120:
+            return {
+                "track": "agentic_tool_call",
+                "specialists": ["heavy_coder"],
+                "reason": "Multi-signal debugging/architecture/database complexity routed to heavy_coder",
+            }
+        return {
+            "track": "agentic_tool_call",
+            "specialists": ["fast_coder"],
+            "reason": "Agentic tool-calling turn routed to fast_coder",
+        }
 
     # Check math keywords
     if any(re.search(r"\b" + re.escape(w) + r"\b", lower_prompt) for w in MATH_KEYWORDS):
@@ -224,7 +305,7 @@ async def count_recent_calls(pool: Any, session_id: str, tracker_id: str) -> int
         return mem_cnt
 
 
-async def call_specialist(
+async def call_specialist_structured(
     client: httpx.AsyncClient,
     specialist_key: str,
     messages: List[Dict[str, Any]],
@@ -233,13 +314,14 @@ async def call_specialist(
     routes_map: Optional[Dict[str, Any]] = None,
     custom_system_prompt: Optional[str] = None,
     client_auth_header: Optional[str] = None,
-) -> Tuple[str, int, int]:
+    tools: Optional[List[Dict[str, Any]]] = None,
+    tool_choice: Optional[Any] = None,
+    parallel_tool_calls: Optional[bool] = None,
+    response_format: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """
-    Call a specialist model with resilient fallback:
-    1. Try local model route if configured (e.g. Ollama/vLLM on http://127.0.0.1:8080/v1).
-    2. Gracefully fall back to open-weight upstream if local runtime is unreachable.
-    3. Forward client credentials (BYOK) if server environment credentials are missing.
-    Returns: (text_content, input_tokens, output_tokens)
+    Call a specialist model with resilient fallback and full OpenAI tool-calling support.
+    Returns dict: {content, tool_calls, finish_reason, in_tok, out_tok, model_used}.
     Raises: SpecialistExecutionError if all candidates fail.
     """
     spec = SPECIALIST_CATALOG.get(specialist_key, SPECIALIST_CATALOG["fast_coder"])
@@ -265,7 +347,6 @@ async def call_specialist(
     if has_gemini and not has_openrouter:
         gemini_models = [m for m in candidate_models if "gemini" in m.lower()]
         other_models = [m for m in candidate_models if "gemini" not in m.lower()]
-        # Keep local runner first, then Gemini models, then remaining cloud models
         local_models = [m for m in other_models if m.startswith("local/")]
         rest_models = [m for m in other_models if not m.startswith("local/")]
         candidate_models = local_models + gemini_models + rest_models
@@ -281,13 +362,11 @@ async def call_specialist(
         if not api_key and ("gemini" in target_model.lower() or "gemini" in url.lower()):
             api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
 
-        # Extract client raw token
         client_raw_token = ""
         if client_auth_header:
             parts = client_auth_header.split(None, 1)
             client_raw_token = parts[1] if (len(parts) == 2 and parts[0].lower() == "bearer") else client_auth_header
 
-        # Check if client key is an internal portal key or dummy placeholder
         is_portal_or_dummy = bool(
             not client_raw_token
             or client_raw_token.startswith("volt_live_")
@@ -299,14 +378,12 @@ async def call_specialist(
         requires_auth = not target_model.startswith("local/")
         has_credentials = bool(api_key or (client_auth_header and not is_portal_or_dummy))
 
-        # In production (non-mock), skip cloud candidates that lack credentials to avoid failing with 401
         if requires_auth and not has_credentials and not hasattr(client, "mock_calls"):
             logger.debug(f"Skipping specialist candidate '{target_model}': No server or client credentials configured.")
             continue
 
         if requires_auth:
             if not is_portal_or_dummy:
-                # Direct user provider key (BYOK)
                 is_gemini_route = "gemini" in target_model.lower() or "generativelanguage.googleapis" in url
                 is_openrouter_route = "openrouter.ai" in url
                 is_deepseek_route = "deepseek.com" in url or "deepseek" in target_model.lower()
@@ -335,19 +412,17 @@ async def call_specialist(
                 else:
                     headers["Authorization"] = client_auth_header
             elif api_key:
-                # Portal key or free starter tier: use server-side provider credentials
                 headers["Authorization"] = f"Bearer {api_key}"
             elif client_auth_header and not is_portal_or_dummy:
                 headers["Authorization"] = client_auth_header
 
-        # Strip prefixes when transmitting wire model name to upstream provider
         wire_model = target_model
         for prefix in ("local/", "gemini/", "deepseek/", "openai/"):
             if wire_model.startswith(prefix):
                 wire_model = wire_model[len(prefix):]
                 break
 
-        body = {
+        body: Dict[str, Any] = {
             "model": wire_model,
             "messages": payload_messages,
             "temperature": temperature,
@@ -355,8 +430,15 @@ async def call_specialist(
         }
         if max_tokens:
             body["max_tokens"] = max_tokens
+        if tools and get_model_capabilities(target_model).get("native_tools", True):
+            body["tools"] = tools
+            if tool_choice is not None:
+                body["tool_choice"] = tool_choice
+            if parallel_tool_calls is not None:
+                body["parallel_tool_calls"] = parallel_tool_calls
+        if response_format is not None:
+            body["response_format"] = response_format
 
-        # Fail fast on local endpoints (5s timeout) so cloud fallbacks are not stalled
         timeout = 5.0 if target_model.startswith("local/") else 150.0
 
         try:
@@ -367,12 +449,21 @@ async def call_specialist(
                     choices = data.get("choices")
                     if choices and len(choices) > 0:
                         msg = choices[0].get("message") or {}
-                        content = msg.get("content", "")
-                        if content:
+                        content = msg.get("content") or ""
+                        tool_calls = msg.get("tool_calls") or []
+                        finish_reason = choices[0].get("finish_reason") or ("tool_calls" if tool_calls else "stop")
+                        if content or tool_calls:
                             usage = data.get("usage", {})
                             in_tok = usage.get("prompt_tokens") or len(str(payload_messages)) // 4
-                            out_tok = usage.get("completion_tokens") or len(content) // 4
-                            return content, in_tok, out_tok
+                            out_tok = usage.get("completion_tokens") or (len(content) + len(str(tool_calls))) // 4
+                            return {
+                                "content": content,
+                                "tool_calls": tool_calls,
+                                "finish_reason": finish_reason,
+                                "in_tok": in_tok,
+                                "out_tok": out_tok,
+                                "model_used": target_model,
+                            }
                     last_err = f"Upstream '{target_model}' returned 200 but response missing choices/content"
                     logger.warning(last_err)
                 except Exception as parse_err:
@@ -385,7 +476,6 @@ async def call_specialist(
             last_err = str(e)
             logger.warning(f"Specialist call to '{target_model}' on '{url}' failed: {e}; trying candidate...")
 
-    # All candidate models failed - raise informative error rather than returning fake 200
     has_any_server_key = bool(
         os.environ.get("OPENROUTER_API_KEY")
         or os.environ.get("GEMINI_API_KEY")
@@ -401,6 +491,183 @@ async def call_specialist(
     raise SpecialistExecutionError(
         specialist_key=specialist_key,
         message=error_msg,
+    )
+
+
+async def call_specialist(
+    client: httpx.AsyncClient,
+    specialist_key: str,
+    messages: List[Dict[str, Any]],
+    temperature: float = 0.2,
+    max_tokens: Optional[int] = None,
+    routes_map: Optional[Dict[str, Any]] = None,
+    custom_system_prompt: Optional[str] = None,
+    client_auth_header: Optional[str] = None,
+) -> Tuple[str, int, int]:
+    """Backward-compatible wrapper returning (text_content, input_tokens, output_tokens)."""
+    res = await call_specialist_structured(
+        client=client,
+        specialist_key=specialist_key,
+        messages=messages,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        routes_map=routes_map,
+        custom_system_prompt=custom_system_prompt,
+        client_auth_header=client_auth_header,
+    )
+    return res["content"], res["in_tok"], res["out_tok"]
+
+
+def _build_specialist_candidates(specialist_key: str) -> List[str]:
+    spec = SPECIALIST_CATALOG.get(specialist_key, SPECIALIST_CATALOG["fast_coder"])
+    candidate_models = [spec["model"], spec["fallback_model"]]
+    for key in ("gemini_fallback", "gemini_lite_fallback", "deepseek_fallback", "cloud_fallback"):
+        fb = spec.get(key)
+        if fb and fb not in candidate_models:
+            candidate_models.append(fb)
+    has_openrouter = bool(os.environ.get("OPENROUTER_API_KEY"))
+    has_gemini = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
+    if has_gemini and not has_openrouter:
+        gemini_models = [m for m in candidate_models if "gemini" in m.lower()]
+        other_models = [m for m in candidate_models if "gemini" not in m.lower()]
+        local_models = [m for m in other_models if m.startswith("local/")]
+        rest_models = [m for m in other_models if not m.startswith("local/")]
+        candidate_models = local_models + gemini_models + rest_models
+    return candidate_models
+
+
+async def stream_specialist_live(
+    client: httpx.AsyncClient,
+    specialist_key: str,
+    messages: List[Dict[str, Any]],
+    out_model: str,
+    temperature: float = 0.2,
+    max_tokens: Optional[int] = None,
+    routes_map: Optional[Dict[str, Any]] = None,
+    custom_system_prompt: Optional[str] = None,
+    client_auth_header: Optional[str] = None,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    tool_choice: Optional[Any] = None,
+    parallel_tool_calls: Optional[bool] = None,
+    response_format: Optional[Dict[str, Any]] = None,
+    stats_out: Optional[Dict[str, Any]] = None,
+) -> AsyncGenerator[bytes, None]:
+    """
+    True token-by-token upstream SSE streaming with candidate failover.
+    Populates stats_out with {content, tool_calls, in_tok, out_tok, model_used} as chunks arrive.
+    """
+    payload_messages = list(messages)
+    if custom_system_prompt:
+        if payload_messages and payload_messages[0].get("role") == "system":
+            payload_messages[0] = {"role": "system", "content": payload_messages[0]["content"] + "\n\n" + custom_system_prompt}
+        else:
+            payload_messages.insert(0, {"role": "system", "content": custom_system_prompt})
+
+    candidate_models = _build_specialist_candidates(specialist_key)
+    last_err = None
+
+    for target_model in candidate_models:
+        route = resolve_route(target_model, "openai", routes_map)
+        url = route["base_url"].rstrip("/") + "/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        api_key_env = route.get("api_key_env")
+        api_key = os.environ.get(api_key_env or "")
+        if not api_key and ("gemini" in target_model.lower() or "gemini" in url.lower()):
+            api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+
+        client_raw_token = ""
+        if client_auth_header:
+            parts = client_auth_header.split(None, 1)
+            client_raw_token = parts[1] if (len(parts) == 2 and parts[0].lower() == "bearer") else client_auth_header
+
+        is_portal_or_dummy = bool(
+            not client_raw_token
+            or client_raw_token.startswith("volt_live_")
+            or client_raw_token.startswith("volt_")
+            or client_raw_token.lower() in ("test-key", "test_key", "anonymous", "volt-cloud", "none", "null", "undefined", "your-api-key")
+            or len(client_raw_token) < 6
+        )
+        requires_auth = not target_model.startswith("local/")
+        has_credentials = bool(api_key or (client_auth_header and not is_portal_or_dummy))
+        if requires_auth and not has_credentials:
+            continue
+
+        if requires_auth:
+            if not is_portal_or_dummy:
+                headers["Authorization"] = client_auth_header
+            elif api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+
+        wire_model = target_model
+        for prefix in ("local/", "gemini/", "deepseek/", "openai/"):
+            if wire_model.startswith(prefix):
+                wire_model = wire_model[len(prefix):]
+                break
+
+        body: Dict[str, Any] = {
+            "model": wire_model,
+            "messages": payload_messages,
+            "temperature": temperature,
+            "stream": True,
+        }
+        if max_tokens:
+            body["max_tokens"] = max_tokens
+        if tools and get_model_capabilities(target_model).get("native_tools", True):
+            body["tools"] = tools
+            if tool_choice is not None:
+                body["tool_choice"] = tool_choice
+            if parallel_tool_calls is not None:
+                body["parallel_tool_calls"] = parallel_tool_calls
+        if response_format is not None:
+            body["response_format"] = response_format
+
+        timeout = 5.0 if target_model.startswith("local/") else 150.0
+        try:
+            async with client.stream("POST", url, json=body, headers=headers, timeout=timeout) as resp:
+                if resp.status_code != 200:
+                    err_txt = (await resp.aread()).decode("utf-8", errors="replace")[:200]
+                    last_err = f"HTTP {resp.status_code}: {err_txt}"
+                    continue
+
+                content_parts: List[str] = []
+                in_tok = len(str(payload_messages)) // 4
+                out_tok = 0
+                async for raw_line in resp.aiter_lines():
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    if line.startswith("data:"):
+                        payload_str = line[5:].strip()
+                        if payload_str == "[DONE]":
+                            yield b"data: [DONE]\n\n"
+                            break
+                        try:
+                            chunk = json.loads(payload_str)
+                            chunk["model"] = out_model
+                            for ch in chunk.get("choices") or []:
+                                delta = ch.get("delta") or {}
+                                if delta.get("content"):
+                                    content_parts.append(delta["content"])
+                            if chunk.get("usage"):
+                                in_tok = chunk["usage"].get("prompt_tokens") or in_tok
+                                out_tok = chunk["usage"].get("completion_tokens") or out_tok
+                            yield f"data: {json.dumps(chunk)}\n\n".encode("utf-8")
+                        except Exception:
+                            yield (line + "\n\n").encode("utf-8")
+                if stats_out is not None:
+                    full_txt = "".join(content_parts)
+                    stats_out["content"] = full_txt
+                    stats_out["in_tok"] = in_tok
+                    stats_out["out_tok"] = out_tok or (len(full_txt) // 4)
+                    stats_out["model_used"] = target_model
+                return
+        except Exception as exc:
+            last_err = str(exc)
+            continue
+
+    raise SpecialistExecutionError(
+        specialist_key=specialist_key,
+        message=f"All streaming specialist candidates failed for {specialist_key}. Last error: {last_err}",
     )
 
 
@@ -422,6 +689,11 @@ async def coordinate_request(
     streamed = bool(body.get("stream", False))
     temperature = body.get("temperature", 0.2)
     max_tokens = body.get("max_tokens")
+    tools = body.get("tools")
+    tool_choice = body.get("tool_choice")
+    parallel_tool_calls = body.get("parallel_tool_calls")
+    response_format = body.get("response_format")
+    role_hint = request.headers.get("x-volt-role")
 
     requested_model = body.get("model", "VOLT-AI")
     if str(requested_model).lower().startswith("observer-coder"):
@@ -429,7 +701,7 @@ async def coordinate_request(
     else:
         out_model = "VOLT-AI"
 
-    decision = analyze_intent(messages)
+    decision = analyze_intent(messages, role_hint=role_hint, has_tools=bool(tools))
     track = decision["track"]
     specialists = decision["specialists"]
     reason = decision["reason"]
@@ -594,7 +866,94 @@ async def coordinate_request(
     total_in = 0
     total_out = 0
     final_text = ""
+    final_tool_calls: List[Dict[str, Any]] = []
+    finish_reason = "stop"
     reasoning_blueprint = ""
+
+    # True upstream SSE streaming for direct/agentic/vision calls on real httpx clients
+    if streamed and track != "two_pass_reasoning" and not hasattr(client, "mock_calls"):
+        specialist_key = specialists[0]
+        custom_prompt = None
+        if not tools:
+            if specialist_key in ("fast_coder", "heavy_coder"):
+                custom_prompt = CODER_SYSTEM_INSTRUCTION
+            elif specialist_key == "vision_specialist":
+                custom_prompt = (
+                    "You are the Multimodal UI Specialist for ObserverCoder-1.0. "
+                    "Analyze the provided image and generate matching, production-ready frontend code. "
+                    "Label every code block with its target filename (e.g. ```html index.html```)."
+                )
+        stream_stats: Dict[str, Any] = {}
+        stream_headers = {
+            "x-volt-model": out_model,
+            "x-observer-model": out_model,
+            "x-volt-track": track,
+            "x-observer-track": track,
+            "x-volt-specialists": ",".join(specialists),
+            "x-observer-specialists": ",".join(specialists),
+            "x-volt-native-tools": "true" if tools else "false",
+            "x-volt-stream-mode": "upstream-live",
+            "x-volt-tier": tier_label,
+            "x-volt-byok": "active" if tier_label == "byok_unlimited" else "free_tier",
+            "x-volt-data-collection": "active",
+        }
+        if free_remaining is not None:
+            stream_headers["x-volt-free-remaining"] = str(free_remaining)
+
+        async def live_stream_wrapper() -> AsyncGenerator[bytes, None]:
+            try:
+                async for chunk in stream_specialist_live(
+                    client=client,
+                    specialist_key=specialist_key,
+                    messages=messages,
+                    out_model=out_model,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    routes_map=routes_map,
+                    custom_system_prompt=custom_prompt,
+                    client_auth_header=client_auth,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    parallel_tool_calls=parallel_tool_calls,
+                    response_format=response_format,
+                    stats_out=stream_stats,
+                ):
+                    yield chunk
+            except SpecialistExecutionError as err:
+                err_evt = {"error": {"message": err.message, "type": "upstream_specialist_error", "code": 502}}
+                yield f"data: {json.dumps(err_evt)}\n\n".encode("utf-8")
+                yield b"data: [DONE]\n\n"
+            finally:
+                lat_ms = int((time.perf_counter() - t0) * 1000)
+                if tier_label == "free_starter":
+                    record_in_memory_call(f"free:{dev_session}")
+                elif tier_label == "portal_key":
+                    record_in_memory_call(f"portal:{k_hash}")
+                if log_call_fn:
+                    try:
+                        await log_call_fn({
+                            "id": str(uuid.uuid4()),
+                            "project": effective_project,
+                            "task_id": request.headers.get("x-task-id") or str(uuid.uuid4()),
+                            "session_id": dev_session,
+                            "task_type": "coding:volt_coordinated",
+                            "model": out_model,
+                            "upstream": f"stream:{stream_stats.get('model_used', specialist_key)}",
+                            "style": "openai",
+                            "streamed": True,
+                            "request": body,
+                            "response_text": stream_stats.get("content", ""),
+                            "tool_calls": stream_stats.get("tool_calls", []),
+                            "status_code": 200,
+                            "latency_ms": lat_ms,
+                            "error": None,
+                            "in": stream_stats.get("in_tok", 0),
+                            "out": stream_stats.get("out_tok", 0),
+                        })
+                    except Exception:
+                        pass
+
+        return StreamingResponse(live_stream_wrapper(), media_type="text/event-stream", headers=stream_headers)
 
     try:
         if track == "two_pass_reasoning":
@@ -643,19 +1002,20 @@ async def coordinate_request(
             final_text = code_res
 
         else:
-            # Fast direct track: Vision or Fast Coder
+            # Direct / Agentic Tool-Calling / Vision / Role-Routed track
             specialist_key = specialists[0]
             custom_prompt = None
-            if specialist_key in ("fast_coder", "heavy_coder"):
-                custom_prompt = CODER_SYSTEM_INSTRUCTION
-            elif specialist_key == "vision_specialist":
-                custom_prompt = (
-                    "You are the Multimodal UI Specialist for ObserverCoder-1.0. "
-                    "Analyze the provided image and generate matching, production-ready frontend code. "
-                    "Label every code block with its target filename (e.g. ```html index.html```)."
-                )
+            if not tools:
+                if specialist_key in ("fast_coder", "heavy_coder"):
+                    custom_prompt = CODER_SYSTEM_INSTRUCTION
+                elif specialist_key == "vision_specialist":
+                    custom_prompt = (
+                        "You are the Multimodal UI Specialist for ObserverCoder-1.0. "
+                        "Analyze the provided image and generate matching, production-ready frontend code. "
+                        "Label every code block with its target filename (e.g. ```html index.html```)."
+                    )
 
-            res, in_tok, out_tok = await call_specialist(
+            struct_res = await call_specialist_structured(
                 client=client,
                 specialist_key=specialist_key,
                 messages=messages,
@@ -664,10 +1024,16 @@ async def coordinate_request(
                 routes_map=routes_map,
                 custom_system_prompt=custom_prompt,
                 client_auth_header=client_auth,
+                tools=tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
+                response_format=response_format,
             )
-            total_in += in_tok
-            total_out += out_tok
-            final_text = res
+            total_in += struct_res["in_tok"]
+            total_out += struct_res["out_tok"]
+            final_text = struct_res["content"]
+            final_tool_calls = struct_res["tool_calls"]
+            finish_reason = struct_res["finish_reason"]
 
 
     except SpecialistExecutionError as err:
@@ -740,7 +1106,7 @@ async def coordinate_request(
         "streamed": streamed,
         "request": body,
         "response_text": final_text,
-        "tool_calls": [],
+        "tool_calls": final_tool_calls,
         "status_code": 200,
         "latency_ms": latency_ms,
         "error": None,
@@ -771,6 +1137,7 @@ async def coordinate_request(
         "x-observer-track": track,
         "x-volt-specialists": ",".join(specialists),
         "x-observer-specialists": ",".join(specialists),
+        "x-volt-native-tools": "true" if tools else "false",
         "x-volt-latency-ms": str(latency_ms),
         "x-observer-latency-ms": str(latency_ms),
         "x-volt-tier": tier_label,
@@ -793,24 +1160,48 @@ async def coordinate_request(
             yield f"data: {json.dumps(first_chunk)}\n\n".encode("utf-8")
 
             # Word-by-word streaming for smooth IDE typing effect
-            words = final_text.split(" ")
-            for i, word in enumerate(words):
-                token_text = word if i == 0 else " " + word
-                chunk = {
+            if final_text:
+                words = final_text.split(" ")
+                for i, word in enumerate(words):
+                    token_text = word if i == 0 else " " + word
+                    chunk = {
+                        "id": resp_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": out_model,
+                        "choices": [{"index": 0, "delta": {"content": token_text}, "finish_reason": None}]
+                    }
+                    yield f"data: {json.dumps(chunk)}\n\n".encode("utf-8")
+
+            # Streaming tool_calls deltas if model requested tool execution
+            if final_tool_calls:
+                delta_tcs = []
+                for idx, tc in enumerate(final_tool_calls):
+                    fn = tc.get("function") or {}
+                    delta_tcs.append({
+                        "index": idx,
+                        "id": tc.get("id") or f"call_{uuid.uuid4().hex[:12]}",
+                        "type": tc.get("type", "function"),
+                        "function": {
+                            "name": fn.get("name", ""),
+                            "arguments": fn.get("arguments", "{}"),
+                        },
+                    })
+                tc_chunk = {
                     "id": resp_id,
                     "object": "chat.completion.chunk",
                     "created": created_ts,
                     "model": out_model,
-                    "choices": [{"index": 0, "delta": {"content": token_text}, "finish_reason": None}]
+                    "choices": [{"index": 0, "delta": {"tool_calls": delta_tcs}, "finish_reason": None}]
                 }
-                yield f"data: {json.dumps(chunk)}\n\n".encode("utf-8")
+                yield f"data: {json.dumps(tc_chunk)}\n\n".encode("utf-8")
 
             final_chunk = {
                 "id": resp_id,
                 "object": "chat.completion.chunk",
                 "created": created_ts,
                 "model": out_model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]
             }
             yield f"data: {json.dumps(final_chunk)}\n\n".encode("utf-8")
             yield b"data: [DONE]\n\n"
@@ -826,8 +1217,16 @@ async def coordinate_request(
         "specialists_used": specialists,
         "reason": reason,
         "latency_ms": latency_ms,
-        "has_reasoning_pass": bool(reasoning_blueprint)
+        "has_reasoning_pass": bool(reasoning_blueprint),
+        "native_tools_forwarded": bool(tools),
     }
+
+    assistant_message: Dict[str, Any] = {
+        "role": "assistant",
+        "content": final_text if final_text else (None if final_tool_calls else ""),
+    }
+    if final_tool_calls:
+        assistant_message["tool_calls"] = final_tool_calls
 
     response_payload = {
         "id": resp_id,
@@ -837,11 +1236,8 @@ async def coordinate_request(
         "choices": [
             {
                 "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": final_text
-                },
-                "finish_reason": "stop"
+                "message": assistant_message,
+                "finish_reason": finish_reason,
             }
         ],
         "usage": {

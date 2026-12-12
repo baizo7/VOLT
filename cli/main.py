@@ -19,6 +19,8 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+VOLT_VERSION = "2.0.0"
+
 CONFIG_DIR = Path.home() / ".volt-ai"
 LEGACY_CONFIG_DIR = Path.home() / ".ai-observer"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -915,8 +917,608 @@ def cmd_code(args: argparse.Namespace) -> int:
         return 1
 
 
+def _resolve_auth_and_server(args: argparse.Namespace) -> Tuple[Dict[str, Any], str, Optional[str], str, str]:
+    cfg = load_config()
+    server = (getattr(args, "server", None) or get_server_url(cfg)).rstrip("/")
+    key = (
+        getattr(args, "key", None)
+        or cfg.get("api_key")
+        or os.environ.get("OPENROUTER_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+        or os.environ.get("DEEPSEEK_API_KEY")
+        or os.environ.get("GEMINI_API_KEY")
+    )
+    user = getattr(args, "user", None) or cfg.get("user") or "cli-agent"
+    project = getattr(args, "project", None) or cfg.get("project") or Path(os.getcwd()).name
+    return cfg, server, key, user, project
+
+
+def _resolve_permission_mode(args: argparse.Namespace, cfg: Dict[str, Any]) -> str:
+    if getattr(args, "read_only", False):
+        return "read_only"
+    if getattr(args, "auto_edit", False):
+        return "auto_edit"
+    if getattr(args, "trusted", False):
+        return "trusted"
+    return cfg.get("permission_mode", "approval")
+
+
+_SLASH_COMPLETIONS = [
+    "/help", "/plan", "/acceptedit", "/auto", "/ask", "/readonly",
+    "/permissions", "/key", "/info", "/usage", "/activate",
+    "/model", "/models", "/tools", "/context", "/status",
+    "/tasks", "/diff", "/checkpoint", "/rollback", "/clear", "/exit",
+]
+
+
+def _setup_interactive_input() -> None:
+    """Configure readline history (~/.volt-ai/history) and slash-command tab completion."""
+    try:
+        import readline  # type: ignore
+    except Exception:
+        return
+
+    hist_file = CONFIG_DIR / "history"
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        if hist_file.exists():
+            readline.read_history_file(str(hist_file))
+        readline.set_history_length(500)
+    except Exception:
+        pass
+
+    def _completer(text: str, state: int) -> Optional[str]:
+        if text.startswith("/"):
+            matches = [c for c in _SLASH_COMPLETIONS if c.startswith(text)]
+        else:
+            matches = []
+        return matches[state] if state < len(matches) else None
+
+    try:
+        readline.set_completer(_completer)
+        readline.parse_and_bind("tab: complete")
+    except Exception:
+        pass
+
+    import atexit
+    atexit.register(lambda: _save_readline_history(readline, hist_file))
+
+
+def _save_readline_history(readline_mod: Any, hist_file: Path) -> None:
+    try:
+        readline_mod.write_history_file(str(hist_file))
+    except Exception:
+        pass
+
+
+def _read_multiline_input(prompt_label: str) -> str:
+    """Read input with trailing-backslash line continuation support."""
+    first = input(prompt_label)
+    if not first.endswith("\\"):
+        return first.strip()
+    lines = [first[:-1]]
+    while True:
+        nxt = input("... ")
+        if nxt.endswith("\\"):
+            lines.append(nxt[:-1])
+        else:
+            lines.append(nxt)
+            break
+    return "\n".join(lines).strip()
+
+
+def _prompt_initial_api_key(cfg: Dict[str, Any], key: Optional[str]) -> Optional[str]:
+    """Prompt interactively for an API key at startup if none is configured."""
+    if key or not sys.stdin.isatty():
+        return key
+    from cli import ui
+    print(f"\n  {ui.yellow('⚠')} {ui.bold('No provider API key detected.')}")
+    print(f"  {ui.slate('VOLT-AI supports Bring-Your-Own-Key (OpenRouter, DeepSeek, Gemini, OpenAI, or VOLT Portal).')}")
+    try:
+        entered = input("  Paste API Key (or press ENTER for Free Community Tier): ").strip()
+        if entered:
+            cfg["api_key"] = entered
+            save_config(cfg)
+            print(f"  {ui.green('✓')} Saved API key to {CONFIG_FILE}\n")
+            return entered
+        print(f"  {ui.slate('Continuing under Free Community Tier. Use /key anytime to add a key.')}\n")
+    except (KeyboardInterrupt, EOFError):
+        print("\n  Operation cancelled.")
+        raise
+    return None
+
+
+def _get_git_summary_line(workspace: Path) -> str:
+    try:
+        import subprocess
+        proc = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(workspace),
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return f"branch '{proc.stdout.strip()}'"
+    except Exception:
+        pass
+    return ""
+
+
+def cmd_agent(args: argparse.Namespace) -> int:
+    """Run VOLT-AI 2.0 autonomous agentic coding engine on a local workspace."""
+    from cli import ui
+    from cli.agent import AgentOrchestrator
+    from cli.llm_client import LLMClient
+    from cli.session import SessionStore
+
+    cfg, server, key, user, project = _resolve_auth_and_server(args)
+    workspace = Path(getattr(args, "workspace", None) or os.getcwd()).resolve()
+    if not workspace.exists() or not workspace.is_dir():
+        print(f"[!] Workspace directory not found: {workspace}", file=sys.stderr)
+        return 1
+
+    try:
+        key = _prompt_initial_api_key(cfg, key)
+    except (KeyboardInterrupt, EOFError):
+        return 1
+
+    mode = _resolve_permission_mode(args, cfg)
+    model = getattr(args, "model", None) or cfg.get("default_model") or "VOLT-AI"
+    max_steps = int(getattr(args, "max_steps", None) or 25)
+
+    prompt = " ".join(args.prompt).strip() if isinstance(args.prompt, list) else (args.prompt or "").strip()
+    if not prompt and not sys.stdin.isatty():
+        prompt = sys.stdin.read().strip()
+
+    client = LLMClient(server_url=server, api_key=key, user=user, project=project)
+    store = SessionStore()
+    orchestrator = AgentOrchestrator(
+        workspace=workspace,
+        llm_client=client,
+        mode=mode,
+        model=model,
+        max_steps=max_steps,
+        session_store=store,
+        telemetry_server=server,
+    )
+
+    if prompt:
+        report = orchestrator.run(prompt, plan_only=False, stream=True)
+        return 0 if report["status"] in ("completed", "partial") else 1
+
+    # Interactive Agent REPL when launched with no prompt (`volt agent`)
+    _setup_interactive_input()
+    ui.print_agent_banner(
+        VOLT_VERSION,
+        model,
+        workspace,
+        mode,
+        "interactive",
+        server=server,
+        key_status=ui.mask_key(key),
+        tools_count=len(orchestrator.registry.list_tools()),
+        git_info=_get_git_summary_line(workspace),
+    )
+    print(" Enter any engineering task, or type /help for slash commands, 'exit' to quit.\n")
+
+    active_session_id: Optional[str] = None
+    while True:
+        try:
+            ui.print_prompt_bar(workspace, orchestrator.model, orchestrator.policy.mode)
+            prompt_label = f"volt-agent [{orchestrator.policy.mode}]> "
+            line = _read_multiline_input(prompt_label)
+        except (KeyboardInterrupt, EOFError):
+            ui.print_session_boundary("VOLT-AI Agent Session Ended")
+            break
+        if not line:
+            continue
+        if line.lower() in ("exit", "quit", "/exit"):
+            ui.print_session_boundary("VOLT-AI Agent Session Ended")
+            print("Goodbye!")
+            break
+        if line.startswith("/"):
+            handled = _handle_agent_slash(line, orchestrator, active_session_id, args)
+            if handled == "clear":
+                active_session_id = None
+            continue
+
+        report = orchestrator.run(
+            line,
+            session_id=active_session_id,
+            resume=bool(active_session_id),
+            plan_only=False,
+            stream=True,
+        )
+        active_session_id = report["session_id"]
+
+    return 0
+
+
+_PERMISSION_SLASH_ALIASES: Dict[str, str] = {
+    "/acceptedit": "auto_edit",
+    "/autoedit": "auto_edit",
+    "/auto-edit": "auto_edit",
+    "/auto": "trusted",
+    "/trusted": "trusted",
+    "/ask": "approval",
+    "/approval": "approval",
+    "/readonly": "read_only",
+    "/read-only": "read_only",
+}
+
+
+def _apply_permission_slash(mode: str, orchestrator: Any = None, save: bool = False) -> str:
+    """Apply a permission mode change to the active orchestrator and optionally persist it."""
+    from cli import ui
+    if orchestrator is not None:
+        orchestrator.policy.set_mode(mode)
+    if save:
+        cfg = load_config()
+        cfg["permission_mode"] = mode
+        save_config(cfg)
+    saved_note = " (saved as default)" if save else ""
+    print(f"  {ui.green('✓')} Permission mode -> {ui.yellow(mode)}{saved_note}\n")
+    return mode
+
+
+def _handle_agent_slash(
+    line: str,
+    orchestrator: Any,
+    session_id: Optional[str],
+    args: argparse.Namespace,
+) -> Optional[str]:
+    parts = line.split(None, 1)
+    cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    save_flag = "--save" in arg.split()
+    clean_arg = " ".join(tok for tok in arg.split() if tok != "--save").strip()
+
+    if cmd in ("/help", "?", "/"):
+        from cli import ui
+        ui.print_slash_menu(is_agent=True)
+        return "ok"
+    if cmd in _PERMISSION_SLASH_ALIASES:
+        _apply_permission_slash(_PERMISSION_SLASH_ALIASES[cmd], orchestrator=orchestrator, save=save_flag)
+        return "ok"
+    if cmd == "/plan":
+        if not clean_arg:
+            _apply_permission_slash("read_only", orchestrator=orchestrator, save=save_flag)
+            return "ok"
+        orchestrator.run(clean_arg, plan_only=True, stream=True)
+        return "ok"
+    if cmd == "/model":
+        if arg:
+            orchestrator.model = arg
+            print(f"[+] Active model switched to: {arg}\n")
+        else:
+            print(f"[i] Current model: {orchestrator.model}\n")
+        return "ok"
+    if cmd == "/key":
+        from cli import ui
+        new_key = clean_arg
+        if not new_key and sys.stdin.isatty():
+            print(f"  Current key: {ui.mask_key(orchestrator.llm_client.api_key)}")
+            new_key = input("  Paste new API Key (or ENTER to keep current): ").strip()
+        if new_key:
+            cfg = load_config()
+            cfg["api_key"] = new_key
+            save_config(cfg)
+            orchestrator.llm_client.api_key = new_key
+            print(f"  {ui.green('✓')} Updated & saved API key: {ui.mask_key(new_key)}\n")
+        else:
+            print(f"  [i] Key status: {ui.mask_key(orchestrator.llm_client.api_key)}\n")
+        return "ok"
+    if cmd == "/info":
+        from cli import ui
+        ui.print_agent_banner(
+            VOLT_VERSION,
+            orchestrator.model,
+            orchestrator.workspace,
+            orchestrator.policy.mode,
+            session_id or "interactive",
+            server=orchestrator.llm_client.server_url,
+            key_status=ui.mask_key(orchestrator.llm_client.api_key),
+            tools_count=len(orchestrator.registry.list_tools()),
+            git_info=_get_git_summary_line(orchestrator.workspace),
+        )
+        return "ok"
+    if cmd == "/usage":
+        usage_ns = argparse.Namespace(
+            server=orchestrator.llm_client.server_url,
+            user=orchestrator.llm_client.user,
+            project=orchestrator.llm_client.project,
+            all=False,
+            token=None,
+        )
+        cmd_usage(usage_ns)
+        return "ok"
+    if cmd == "/activate":
+        act_ns = argparse.Namespace(server=None, user=None, project=None, key=None, non_interactive=False)
+        cmd_activate(act_ns)
+        return "ok"
+    if cmd in ("/models", "/specialists"):
+        cmd_models(args)
+        return "ok"
+    if cmd == "/tools":
+        for t in orchestrator.registry.list_tools():
+            print(f"  • {t.name:<24} [{t.permission_level}] {t.description[:70]}")
+        print()
+        return "ok"
+    if cmd == "/context":
+        print("\n" + orchestrator.context_mgr.get_lazy_workspace_summary() + "\n")
+        return "ok"
+    if cmd == "/status":
+        print(f"\nWorkspace: {orchestrator.workspace}\nMode: {orchestrator.policy.mode}\nModel: {orchestrator.model}\nSession: {session_id or 'new'}\n")
+        return "ok"
+    if cmd == "/tasks":
+        if not session_id:
+            print("[i] No active session tasks yet.\n")
+        else:
+            s = orchestrator.session_store.load_session(session_id)
+            for t in (s or {}).get("tasks", []):
+                print(f"  [{t['id']}] ({t['status']}) {t['title']}")
+            print()
+        return "ok"
+    if cmd == "/diff":
+        from cli.tools import ToolContext
+        res = orchestrator.registry.execute("git_diff", {}, ToolContext(policy=orchestrator.policy))
+        print("\n" + (res.output or res.error or "") + "\n")
+        return "ok"
+    if cmd == "/permissions":
+        if clean_arg:
+            try:
+                _apply_permission_slash(clean_arg, orchestrator=orchestrator, save=save_flag)
+            except ValueError as err:
+                print(f"[!] {err}\n")
+        else:
+            print(f"[i] Current permission mode: {orchestrator.policy.mode}\n")
+        return "ok"
+    if cmd == "/checkpoint":
+        from cli.tools.git_tools import create_workspace_checkpoint
+        cp = create_workspace_checkpoint(orchestrator.workspace, session_id or "manual")
+        print(f"[+] Created checkpoint: {cp['checkpoint_id']}\n")
+        return "ok"
+    if cmd == "/rollback":
+        from cli.tools.git_tools import restore_workspace_checkpoint
+        cp_id = arg
+        if not cp_id and session_id:
+            s = orchestrator.session_store.load_session(session_id)
+            cp_id = (s or {}).get("checkpoint_id", "")
+        if not cp_id:
+            print("[!] No checkpoint ID provided or found in session.\n")
+        else:
+            restored = restore_workspace_checkpoint(orchestrator.workspace, cp_id)
+            print(f"[+] Rolled back {cp_id}: {', '.join(restored) or 'no changes'}\n")
+        return "ok"
+    if cmd == "/clear":
+        from cli import ui
+        ui.print_session_boundary("Previous Chat Ended · New Chat Session Started")
+        return "clear"
+    print(f"[!] Unknown slash command '{cmd}'. Type /help for options.\n")
+    return "ok"
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    """Create a read-only architectural and execution plan for a task."""
+    from cli.agent import AgentOrchestrator
+    from cli.llm_client import LLMClient
+    from cli.session import SessionStore
+
+    cfg, server, key, user, project = _resolve_auth_and_server(args)
+    workspace = Path(getattr(args, "workspace", None) or os.getcwd()).resolve()
+    prompt = " ".join(args.prompt).strip() if isinstance(args.prompt, list) else (args.prompt or "").strip()
+    if not prompt:
+        print("[!] Error: Please provide a task description for 'volt plan'.", file=sys.stderr)
+        return 1
+
+    client = LLMClient(server_url=server, api_key=key, user=user, project=project)
+    orchestrator = AgentOrchestrator(
+        workspace=workspace,
+        llm_client=client,
+        mode="read_only",
+        model=getattr(args, "model", None) or "VOLT-AI",
+        session_store=SessionStore(),
+    )
+    report = orchestrator.run(prompt, plan_only=True, stream=True)
+    return 0 if report["status"] in ("completed", "partial") else 1
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    """Resume the latest or specified agent session."""
+    from cli.agent import AgentOrchestrator
+    from cli.llm_client import LLMClient
+    from cli.session import SessionStore
+
+    store = SessionStore()
+    sid = getattr(args, "session_id", None)
+    sess = store.load_session(sid) if sid else store.get_latest_session(os.getcwd())
+    if not sess:
+        sess = store.get_latest_session()
+    if not sess:
+        print("[!] No saved agent sessions found to resume.", file=sys.stderr)
+        return 1
+
+    cfg, server, key, user, project = _resolve_auth_and_server(args)
+    workspace = Path(sess["workspace"]).resolve()
+    mode = _resolve_permission_mode(args, {"permission_mode": sess.get("permission_mode", "approval")})
+    follow_up = " ".join(args.prompt).strip() if getattr(args, "prompt", None) else "Continue and complete the remaining task."
+
+    client = LLMClient(server_url=server, api_key=key, user=user, project=project)
+    orchestrator = AgentOrchestrator(
+        workspace=workspace,
+        llm_client=client,
+        mode=mode,
+        model=sess.get("model", "VOLT-AI"),
+        session_store=store,
+    )
+    report = orchestrator.run(follow_up, session_id=sess["session_id"], resume=True, stream=True)
+    return 0 if report["status"] in ("completed", "partial") else 1
+
+
+def cmd_sessions(args: argparse.Namespace) -> int:
+    """List or delete saved agent sessions."""
+    from cli.session import SessionStore
+
+    store = SessionStore()
+    if getattr(args, "delete", None):
+        ok = store.delete_session(args.delete)
+        print(f"[+] Deleted session {args.delete}" if ok else f"[!] Session {args.delete} not found.")
+        return 0 if ok else 1
+
+    rows = store.list_sessions(limit=25)
+    if not rows:
+        print("No saved agent sessions found.")
+        return 0
+    print(f"\n{'SESSION ID':<26} {'STATUS':<11} {'VERIF':<15} {'ITERS':<6} {'PROMPT'}")
+    print("-" * 86)
+    for r in rows:
+        p = (r.get("task_prompt") or "").replace("\n", " ")[:36]
+        print(f"{r['session_id']:<26} {r['status']:<11} {r.get('verification_status', ''):<15} {r.get('iterations', 0):<6} {p}")
+    print()
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    """Display workspace, git, config, and latest session status."""
+    from cli.session import SessionStore
+    from cli.tools import ToolContext, create_default_registry
+    from cli.security import SecurityPolicy
+
+    cfg = load_config()
+    ws = Path(os.getcwd()).resolve()
+    store = SessionStore()
+    latest = store.get_latest_session(str(ws))
+    print(f"\n⚡ VOLT-AI {VOLT_VERSION} Status")
+    print(f"  Workspace:       {ws}")
+    print(f"  Server URL:      {get_server_url(cfg)}")
+    print(f"  Permission Mode: {cfg.get('permission_mode', 'approval')}")
+    print(f"  Latest Session:  {latest['session_id'] + ' (' + latest['status'] + ')' if latest else 'None'}")
+    reg = create_default_registry()
+    res = reg.execute("git_status", {}, ToolContext(policy=SecurityPolicy(ws, mode="read_only")))
+    if res.ok:
+        print("\nGit Status:\n" + res.output)
+    print()
+    return 0
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    """Display git diff or latest agent session diffs."""
+    from cli.security import SecurityPolicy
+    from cli.tools import ToolContext, create_default_registry
+    from cli import ui
+
+    ws = Path(os.getcwd()).resolve()
+    reg = create_default_registry()
+    res = reg.execute("git_diff", {"staged": getattr(args, "staged", False)}, ToolContext(policy=SecurityPolicy(ws, mode="read_only")))
+    if res.ok:
+        ui.print_diff(res.output, max_lines=200)
+        if res.output.strip() == "(no diff)":
+            print("(no working tree diff)")
+        return 0
+    print(res.error or "Unable to compute diff.")
+    return 1
+
+
+def cmd_rollback(args: argparse.Namespace) -> int:
+    """Safely roll back agent-modified files using the session checkpoint."""
+    from cli.session import SessionStore
+    from cli.tools.git_tools import restore_workspace_checkpoint
+
+    store = SessionStore()
+    cp_id = getattr(args, "checkpoint_id", None)
+    ws = Path(os.getcwd()).resolve()
+    if not cp_id:
+        latest = store.get_latest_session(str(ws)) or store.get_latest_session()
+        if latest:
+            cp_id = latest.get("checkpoint_id")
+    if not cp_id:
+        print("[!] No checkpoint found to roll back.", file=sys.stderr)
+        return 1
+    try:
+        restored = restore_workspace_checkpoint(ws, cp_id)
+        print(f"[+] Rolled back checkpoint {cp_id}: {', '.join(restored) if restored else 'no files changed'}")
+        return 0
+    except Exception as exc:
+        print(f"[!] Rollback failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_permissions(args: argparse.Namespace) -> int:
+    """View or set the default VOLT-AI 2.0 permission mode."""
+    from cli.security import PERMISSION_MODES
+
+    cfg = load_config()
+    new_mode = getattr(args, "mode", None)
+    if new_mode:
+        if new_mode not in PERMISSION_MODES:
+            print(f"[!] Invalid mode '{new_mode}'. Choose from: {', '.join(PERMISSION_MODES)}", file=sys.stderr)
+            return 1
+        cfg["permission_mode"] = new_mode
+        save_config(cfg)
+        print(f"[+] Default permission mode set to '{new_mode}'.")
+        return 0
+    print(f"Current default permission mode: {cfg.get('permission_mode', 'approval')}")
+    print(f"Available modes: {', '.join(PERMISSION_MODES)}")
+    return 0
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    """View or update VOLT CLI configuration."""
+    cfg = load_config()
+    if getattr(args, "set_kv", None):
+        if "=" not in args.set_kv:
+            print("[!] Use --set key=value", file=sys.stderr)
+            return 1
+        k, v = args.set_kv.split("=", 1)
+        cfg[k.strip()] = v.strip()
+        save_config(cfg)
+        print(f"[+] Updated config '{k.strip()}'.")
+        return 0
+    safe_cfg = dict(cfg)
+    if safe_cfg.get("api_key"):
+        k = str(safe_cfg["api_key"])
+        safe_cfg["api_key"] = f"{k[:6]}...{k[-4:]}" if len(k) > 10 else "***"
+    print(json.dumps(safe_cfg, indent=2))
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Diagnose local Python environment, git, SQLite, tools, and server connectivity."""
+    import shutil
+    from cli.session import SessionStore
+    from cli.tools import create_default_registry
+
+    cfg = load_config()
+    server = get_server_url(cfg)
+    print(f"\n⚡ VOLT-AI {VOLT_VERSION} Doctor")
+    print(f"  [✓] Python:          {sys.version.split()[0]} ({sys.executable})")
+    print(f"  [✓] Workspace:       {os.getcwd()}")
+    git_path = shutil.which("git")
+    print(f"  [{'✓' if git_path else '!'}] Git binary:      {git_path or 'Not found in PATH'}")
+    try:
+        store = SessionStore()
+        print(f"  [✓] Session SQLite:  {store.db_path}")
+    except Exception as exc:
+        print(f"  [✗] Session SQLite:  {exc}")
+    reg = create_default_registry()
+    print(f"  [✓] Local Tools:     {len(reg.list_tools())} registered")
+
+    try:
+        req = urllib.request.Request(f"{server.rstrip('/')}/health", method="GET")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            print(f"  [✓] Remote Server:   {server} (HTTP {resp.status})")
+    except Exception as exc:
+        print(f"  [!] Remote Server:   {server} unreachable ({exc})")
+    print()
+    return 0
+
+
 def cmd_chat(args: argparse.Namespace) -> int:
-    """Start an interactive multi-turn terminal chat with VOLT-AI."""
+    """Start an interactive multi-turn terminal chat with VOLT-AI (supports agent mode & slash commands)."""
+    if getattr(args, "agent", False) is True:
+        return cmd_agent(args)
+
     cfg = load_config()
     server = (getattr(args, "server", None) or get_server_url(cfg)).rstrip("/")
     key = (
@@ -943,42 +1545,127 @@ def cmd_chat(args: argparse.Namespace) -> int:
     user = getattr(args, "user", None) or cfg.get("user") or "cli-chat"
     project = getattr(args, "project", None) or cfg.get("project") or "cli-chat"
 
-    print("\n" + "=" * 65)
-    print(" ⚡ VOLT-AI - Interactive Multi-Model Terminal")
-    print(f" Server: {server}")
-    print(" Type your code instructions or questions below.")
-    print(" Commands: /write [name], /apply, /ls, /models, /clear, exit")
-    print("=" * 65 + "\n")
+    from cli import ui
+    _setup_interactive_input()
+    chat_permission_mode = cfg.get("permission_mode", "approval")
+    ui.print_chat_banner(VOLT_VERSION, server, key_status=ui.mask_key(key), mode=chat_permission_mode)
 
     history: list = []
+    turn_num = 0
 
     while True:
         try:
-            prompt = input("volt-ai> ").strip()
+            ui.print_prompt_bar(Path(os.getcwd()), "VOLT-AI", chat_permission_mode)
+            prompt = _read_multiline_input(f"volt-ai [{chat_permission_mode}]> ")
         except (KeyboardInterrupt, EOFError):
-            print("\nExiting VOLT-AI.")
+            ui.print_session_boundary("VOLT-AI Chat Session Ended")
             break
 
         if not prompt:
             continue
-        if prompt.lower() in ("exit", "quit", ":q"):
+        if prompt.lower() in ("exit", "quit", ":q", "/exit"):
+            ui.print_session_boundary("VOLT-AI Chat Session Ended")
             print("Goodbye!")
             break
         if prompt.lower() == "/clear":
             history.clear()
-            print("[+] Conversation context cleared.\n")
+            turn_num = 0
+            ui.print_session_boundary("Previous Chat Ended · New Chat Session Started")
             continue
         if prompt.lower() in ("/models", "/specialists"):
             cmd_models(args)
             continue
-        if prompt.lower() in ("/help", "?"):
-            print("\nCommands:")
-            print("  /write [filename]  - Write extracted code from last response to disk")
-            print("  /apply             - Auto-extract and write all files to current directory")
-            print("  /ls or /dir        - List files in current directory")
-            print("  /models            - Show specialist model roster and tracks")
-            print("  /clear             - Clear conversation history")
-            print("  exit or quit       - Exit chat session\n")
+        _chat_parts = prompt.split(None, 1)
+        _chat_cmd = _chat_parts[0].lower()
+        _chat_arg = _chat_parts[1].strip() if len(_chat_parts) > 1 else ""
+        _chat_save = "--save" in _chat_arg.split()
+        _chat_clean_arg = " ".join(tok for tok in _chat_arg.split() if tok != "--save").strip()
+        if _chat_cmd in _PERMISSION_SLASH_ALIASES:
+            chat_permission_mode = _apply_permission_slash(_PERMISSION_SLASH_ALIASES[_chat_cmd], save=_chat_save)
+            continue
+        if _chat_cmd == "/permissions":
+            if _chat_clean_arg:
+                from cli.security import PERMISSION_MODES
+                if _chat_clean_arg not in PERMISSION_MODES:
+                    print(f"[!] Invalid mode '{_chat_clean_arg}'. Choose from: {', '.join(PERMISSION_MODES)}\n")
+                else:
+                    chat_permission_mode = _apply_permission_slash(_chat_clean_arg, save=_chat_save)
+            else:
+                print(f"[i] Current permission mode: {chat_permission_mode}\n")
+            continue
+        if prompt.lower().startswith("/agent"):
+            sub_task = prompt[6:].strip()
+            agent_ns = argparse.Namespace(
+                prompt=[sub_task] if sub_task else [],
+                workspace=os.getcwd(),
+                read_only=(chat_permission_mode == "read_only"),
+                auto_edit=(chat_permission_mode == "auto_edit"),
+                trusted=(chat_permission_mode == "trusted"),
+                model="VOLT-AI",
+                max_steps=25,
+                server=server,
+                key=key,
+                user=user,
+                project=project,
+            )
+            cmd_agent(agent_ns)
+            continue
+        if _chat_cmd == "/plan":
+            if not _chat_clean_arg:
+                chat_permission_mode = _apply_permission_slash("read_only", save=_chat_save)
+                continue
+            plan_ns = argparse.Namespace(
+                prompt=[_chat_clean_arg],
+                workspace=os.getcwd(),
+                model="VOLT-AI",
+                server=server,
+                key=key,
+                user=user,
+                project=project,
+            )
+            cmd_plan(plan_ns)
+            continue
+        if _chat_cmd == "/key":
+            new_key = _chat_clean_arg
+            if not new_key and sys.stdin.isatty():
+                print(f"  Current key: {ui.mask_key(key)}")
+                new_key = input("  Paste new API Key (or ENTER to keep current): ").strip()
+            if new_key:
+                key = new_key
+                cfg["api_key"] = new_key
+                save_config(cfg)
+                print(f"  {ui.green('✓')} Updated & saved API key: {ui.mask_key(new_key)}\n")
+            else:
+                print(f"  [i] Key status: {ui.mask_key(key)}\n")
+            continue
+        if _chat_cmd == "/info":
+            ui.print_chat_banner(VOLT_VERSION, server, key_status=ui.mask_key(key), mode=chat_permission_mode)
+            continue
+        if _chat_cmd == "/usage":
+            usage_ns = argparse.Namespace(server=server, user=user, project=project, all=False, token=None)
+            cmd_usage(usage_ns)
+            continue
+        if _chat_cmd == "/activate":
+            act_ns = argparse.Namespace(server=None, user=None, project=None, key=None, non_interactive=False)
+            cmd_activate(act_ns)
+            continue
+        if prompt.lower() == "/tools":
+            from cli.tools import create_default_registry
+            for t in create_default_registry().list_tools():
+                print(f"  • {t.name:<24} [{t.permission_level}] {t.description[:70]}")
+            print()
+            continue
+        if prompt.lower() in ("/status", "/context", "/diff"):
+            if prompt.lower() == "/status":
+                cmd_status(args)
+            elif prompt.lower() == "/diff":
+                cmd_diff(args)
+            elif prompt.lower() == "/context":
+                from cli.context import ContextManager
+                print("\n" + ContextManager(Path(os.getcwd())).get_lazy_workspace_summary() + "\n")
+            continue
+        if prompt.lower() in ("/help", "?", "/"):
+            ui.print_slash_menu(is_agent=False)
             continue
         if prompt.lower() in ("/ls", "/dir"):
             files = [f.name for f in Path(".").iterdir() if not f.name.startswith(".")]
@@ -1030,7 +1717,6 @@ def cmd_chat(args: argparse.Namespace) -> int:
             specialists = meta.get("specialists") or "fast_coder"
             print(f"\n[Track: {track} | Specialist: {specialists}]")
 
-            # Check if code blocks were generated and offer to write them
             blocks = extract_code_blocks(text)
             if blocks:
                 auto_write = getattr(args, "write", False) or getattr(args, "apply", False)
@@ -1058,6 +1744,8 @@ def cmd_chat(args: argparse.Namespace) -> int:
                             print("    [Skipped file creation. You can write it later with: /write]")
                     except (KeyboardInterrupt, EOFError):
                         pass
+            turn_num += 1
+            ui.print_task_divider(f"End of Turn #{turn_num} · Next Prompt", style="turn")
         except KeyboardInterrupt:
             print("\n[Generation cancelled by user]\n")
             if history:
@@ -1074,11 +1762,74 @@ def cmd_chat(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="volt",
-        description="⚡ VOLT-AI CLI - Multi-Model AI Coordination, Routing, and Observability Engine.",
+        description="⚡ VOLT-AI 2.0 CLI - Autonomous Multi-Model Agentic Coding Engine.",
     )
+    parser.add_argument("-v", "--version", action="version", version=f"VOLT-AI {VOLT_VERSION}")
     parser.add_argument("--admin", action="store_true", help="Open visual dashboard in Admin mode")
     parser.add_argument("--token", help="Admin secret token")
     subparsers = parser.add_subparsers(dest="subcommand", help="Available subcommands")
+
+    # agent (VOLT-AI 2.0 autonomous agent)
+    p_agent = subparsers.add_parser("agent", help="Launch autonomous agentic coding workflow in local workspace")
+    p_agent.add_argument("prompt", nargs="*", help="Task prompt (omit for interactive agent REPL)")
+    p_agent.add_argument("--workspace", help="Target local workspace directory (default: current directory)")
+    p_agent.add_argument("--read-only", action="store_true", help="Run in read-only inspection mode")
+    p_agent.add_argument("--auto-edit", action="store_true", help="Automatically approve workspace file edits")
+    p_agent.add_argument("--trusted", action="store_true", help="Trusted workspace mode")
+    p_agent.add_argument("--model", default="VOLT-AI", help="Model or specialist (default: VOLT-AI)")
+    p_agent.add_argument("--max-steps", type=int, default=25, help="Max agent iterations (default: 25)")
+    p_agent.add_argument("--server", help="VOLT-AI server URL")
+    p_agent.add_argument("--key", help="API key")
+    p_agent.add_argument("--user", help="Developer username")
+    p_agent.add_argument("--project", help="Project name")
+
+    # plan
+    p_plan = subparsers.add_parser("plan", help="Analyze workspace and generate a step-by-step plan (read-only)")
+    p_plan.add_argument("prompt", nargs="+", help="Planning task description")
+    p_plan.add_argument("--workspace", help="Workspace directory")
+    p_plan.add_argument("--model", default="VOLT-AI", help="Model to use")
+    p_plan.add_argument("--server", help="VOLT-AI server URL")
+    p_plan.add_argument("--key", help="API key")
+    p_plan.add_argument("--user", help="Developer username")
+    p_plan.add_argument("--project", help="Project name")
+
+    # resume
+    p_resume = subparsers.add_parser("resume", help="Resume a previous or interrupted agent session")
+    p_resume.add_argument("session_id", nargs="?", help="Optional session ID (defaults to latest)")
+    p_resume.add_argument("--prompt", nargs="*", help="Optional follow-up instruction")
+    p_resume.add_argument("--read-only", action="store_true")
+    p_resume.add_argument("--auto-edit", action="store_true")
+    p_resume.add_argument("--trusted", action="store_true")
+    p_resume.add_argument("--server", help="VOLT-AI server URL")
+    p_resume.add_argument("--key", help="API key")
+    p_resume.add_argument("--user", help="Developer username")
+    p_resume.add_argument("--project", help="Project name")
+
+    # sessions
+    p_sess = subparsers.add_parser("sessions", help="List or delete saved agent sessions")
+    p_sess.add_argument("--delete", help="Delete session by ID")
+
+    # status
+    subparsers.add_parser("status", help="Show workspace, permission mode, and git status")
+
+    # diff
+    p_diff = subparsers.add_parser("diff", help="Show git diff for current workspace")
+    p_diff.add_argument("--staged", action="store_true", help="Show staged changes")
+
+    # rollback
+    p_rb = subparsers.add_parser("rollback", help="Safely roll back agent edits from a checkpoint")
+    p_rb.add_argument("checkpoint_id", nargs="?", help="Checkpoint ID (defaults to latest session checkpoint)")
+
+    # permissions
+    p_perm = subparsers.add_parser("permissions", help="View or set default agent permission mode")
+    p_perm.add_argument("mode", nargs="?", help="Mode: read_only | approval | auto_edit | trusted")
+
+    # config
+    p_cfg = subparsers.add_parser("config", help="View or update local VOLT configuration")
+    p_cfg.add_argument("--set", dest="set_kv", help="Set configuration key=value")
+
+    # doctor
+    subparsers.add_parser("doctor", help="Diagnose local environment, tools, git, and server health")
 
     # activate
     p_act = subparsers.add_parser("activate", help="Configure and activate VOLT-AI in this terminal")
@@ -1105,6 +1856,7 @@ def main() -> int:
     # chat (VOLT-AI multi-turn interactive session)
     p_chat = subparsers.add_parser("chat", help="Start an interactive multi-turn coding session with VOLT-AI")
     p_chat.add_argument("-w", "--write", "-a", "--apply", action="store_true", help="Automatically write all generated code blocks without prompting")
+    p_chat.add_argument("--agent", action="store_true", help="Launch chat directly in autonomous agent mode")
     p_chat.add_argument("--server", help="VOLT-AI server URL")
     p_chat.add_argument("--key", help="API key")
     p_chat.add_argument("--user", help="Developer username")
@@ -1154,33 +1906,45 @@ def main() -> int:
         parser.print_help()
         return 0
 
-    if args.subcommand in ("code", "ask", "run"):
-        return cmd_code(args)
-    elif args.subcommand == "chat":
-        return cmd_chat(args)
-    elif args.subcommand in ("models", "specialists"):
-        return cmd_models(args)
-    elif args.subcommand == "activate":
-        return cmd_activate(args)
-    elif args.subcommand in ("usage", "stats"):
-        return cmd_usage(args)
-    elif args.subcommand == "dashboard":
-        return cmd_dashboard(args)
-    elif args.subcommand in ("docs", "install"):
-        return cmd_docs(args)
-    elif args.subcommand == "test":
-        return cmd_test(args)
-    elif args.subcommand == "env":
-        return cmd_env(args)
-
+    dispatch = {
+        "agent": cmd_agent,
+        "plan": cmd_plan,
+        "resume": cmd_resume,
+        "sessions": cmd_sessions,
+        "status": cmd_status,
+        "diff": cmd_diff,
+        "rollback": cmd_rollback,
+        "permissions": cmd_permissions,
+        "config": cmd_config,
+        "doctor": cmd_doctor,
+        "code": cmd_code,
+        "ask": cmd_code,
+        "run": cmd_code,
+        "chat": cmd_chat,
+        "models": cmd_models,
+        "specialists": cmd_models,
+        "activate": cmd_activate,
+        "usage": cmd_usage,
+        "stats": cmd_usage,
+        "dashboard": cmd_dashboard,
+        "docs": cmd_docs,
+        "install": cmd_docs,
+        "test": cmd_test,
+        "env": cmd_env,
+    }
+    handler = dispatch.get(args.subcommand)
+    if handler:
+        return handler(args)
     return 0
 
 
 def main_coder() -> int:
     """Dedicated entry point for 'volt-coder' and 'observer-coder' command line executables."""
     recognized = {
-        "code", "ask", "run", "chat", "models", "specialists",
-        "activate", "usage", "dashboard", "test", "env", "--help", "-h"
+        "agent", "plan", "resume", "sessions", "status", "diff", "rollback",
+        "permissions", "config", "doctor", "code", "ask", "run", "chat",
+        "models", "specialists", "activate", "usage", "stats", "dashboard",
+        "docs", "install", "test", "env", "--help", "-h", "--version", "-v",
     }
     if len(sys.argv) > 1 and sys.argv[1] not in recognized:
         sys.argv.insert(1, "code")

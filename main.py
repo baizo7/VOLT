@@ -60,7 +60,7 @@ from app.dataset import (
     export_sft_dataset,
     split_dataset,
 )
-from app.coordinator import coordinate_request
+from app.coordinator import coordinate_request, get_model_capabilities
 from app.embeddings import get_embedding
 from app.knowledge import (
     index_solution,
@@ -1155,6 +1155,7 @@ async def list_models(request: Request):
             "owned_by": "volt-ai",
             "permission": [],
             "root": "VOLT-AI",
+            "capabilities": get_model_capabilities("VOLT-AI"),
         },
         {
             "id": "volt-ai-1.0",
@@ -1163,6 +1164,7 @@ async def list_models(request: Request):
             "owned_by": "volt-ai",
             "permission": [],
             "root": "VOLT-AI",
+            "capabilities": get_model_capabilities("VOLT-AI"),
         },
         {
             "id": "observer-coder-1.0",
@@ -1171,6 +1173,7 @@ async def list_models(request: Request):
             "owned_by": "volt-ai",
             "permission": [],
             "root": "VOLT-AI",
+            "capabilities": get_model_capabilities("VOLT-AI"),
         }
     ]
     for prefix, cfg in routes.items():
@@ -1181,9 +1184,65 @@ async def list_models(request: Request):
             "id": clean_id,
             "object": "model",
             "created": 1700000000,
-            "owned_by": "ai-model-observer"
+            "owned_by": "ai-model-observer",
+            "capabilities": get_model_capabilities(prefix),
         })
     return {"object": "list", "data": model_list}
+
+
+_AGENT_EVENTS: List[Dict[str, Any]] = []
+
+
+class AgentEventRequest(BaseModel):
+    session_id: str
+    event_type: str  # session_start | tool_call | approval | iteration | session_end | error
+    tool_name: Optional[str] = None
+    specialist: Optional[str] = None
+    status: Optional[str] = None
+    duration_ms: Optional[int] = None
+    tokens_in: Optional[int] = None
+    tokens_out: Optional[int] = None
+    iteration: Optional[int] = None
+    permission_mode: Optional[str] = None
+
+
+@app.post("/agent/events")
+async def record_agent_event(payload: AgentEventRequest, request: Request):
+    """Record anonymized agentic execution telemetry without source code or secrets."""
+    if not check_auth(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    evt = scrub_json(payload.model_dump())
+    evt["ts"] = datetime.now(timezone.utc).isoformat()
+    _AGENT_EVENTS.append(evt)
+    if len(_AGENT_EVENTS) > 2000:
+        del _AGENT_EVENTS[:-2000]
+    try:
+        await live_manager.broadcast("agent_event", evt)
+    except Exception:
+        pass
+    return {"ok": True}
+
+
+@app.get("/agent/metrics")
+async def get_agent_metrics(request: Request):
+    """Aggregate anonymized agentic tool and session telemetry."""
+    if not check_auth(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    sessions = {e["session_id"] for e in _AGENT_EVENTS}
+    tool_calls = [e for e in _AGENT_EVENTS if e.get("event_type") == "tool_call"]
+    approvals = [e for e in _AGENT_EVENTS if e.get("event_type") == "approval"]
+    errors = [e for e in _AGENT_EVENTS if e.get("event_type") == "error" or e.get("status") == "error"]
+    latencies = [e["duration_ms"] for e in tool_calls if isinstance(e.get("duration_ms"), (int, float))]
+    return {
+        "total_sessions": len(sessions),
+        "total_events": len(_AGENT_EVENTS),
+        "tool_calls": len(tool_calls),
+        "tool_success": sum(1 for e in tool_calls if e.get("status") == "ok"),
+        "tool_failed": sum(1 for e in tool_calls if e.get("status") != "ok"),
+        "avg_tool_latency_ms": round(sum(latencies) / len(latencies), 2) if latencies else 0.0,
+        "approvals": len(approvals),
+        "errors": len(errors),
+    }
 
 
 # ---------- intelligent routing recommendations ----------

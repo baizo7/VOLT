@@ -1,13 +1,13 @@
-# ⚡ VOLT-AI
+# ⚡ VOLT-AI 2.0
 
-**Autonomous Multi-Model AI Coordination, Routing & Observability Engine**
+**Standalone Multi-Model Agentic Coding Engine, Router & Observability Platform**
 
-[![PyPI Version](https://img.shields.io/badge/pypi-v1.0.0-blue.svg)](https://pypi.org/project/volt-ai/)
+[![PyPI Version](https://img.shields.io/badge/pypi-v2.0.0-blue.svg)](https://pypi.org/project/volt-ai/)
 [![Author: Baizo](https://img.shields.io/badge/Author-Baizo%20%28S%20Sanjai%29-blue.svg)](https://github.com/baizo7)
 [![Model License: Apache 2.0](https://img.shields.io/badge/Model%20License-Apache%202.0%20%28Open%20Source%29-green.svg)](LICENSE)
 [![Platform License: Proprietary](https://img.shields.io/badge/Platform%20License-Proprietary%20%2F%20Source--Available-red.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-181%20passed%20%28100%25%29-brightgreen.svg)]()
+[![Tests](https://img.shields.io/badge/tests-206%20passed%20%28100%25%29-brightgreen.svg)]()
 [![Cloud Endpoint](https://img.shields.io/badge/Render-Live%20Endpoint-46E3B7.svg)](https://volt-ai-lmgz.onrender.com)
 [![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces%20Demo-blue)](https://huggingface.co/spaces/baizo/volt-ai-studio)
 [![BYOK Architecture](https://img.shields.io/badge/Access-Bring--Your--Own--Key%20%28BYOK%29-orange.svg)]()
@@ -122,6 +122,50 @@ The `volt` CLI provides comprehensive terminal commands:
 
 ---
 
+## 🤖 VOLT-AI 2.0 Agentic Coding Engine
+
+VOLT-AI 2.0 adds an autonomous local agent execution layer on top of the multi-model router:
+
+### Agentic CLI Commands
+```bash
+volt agent                                 # Launch interactive agent REPL in current workspace
+volt agent "Analyse this project"          # Run autonomous project exploration & task execution
+volt agent --read-only "Review codebase"   # Strict read-only codebase audit
+volt agent --workspace PATH --auto-edit    # Auto-approve workspace edits
+volt plan "Implement authentication"       # Read-only architectural planning
+volt resume [session_id]                   # Resume interrupted SQLite session
+volt sessions                              # List or delete saved sessions
+volt status / volt diff / volt rollback    # Inspect workspace, diffs, or undo agent edits
+volt permissions [mode]                    # View/set mode: read_only | approval | auto_edit | trusted
+volt config [--set key=value]              # View/update ~/.volt-ai/config.json
+volt doctor                                # Verify Python, Git, SQLite, tools, and server health
+volt --version                             # Print VOLT-AI 2.0.0
+```
+
+### Permission Modes & Security Architecture
+- **`read_only`**: Read/search/inspect only. Blocks all file edits and shell commands.
+- **`approval`** *(default)*: Allows workspace reads/searches; prompts before file modifications, deletions, or commands.
+- **`auto_edit`**: Auto-approves workspace file writes/edits; still prompts for terminal commands and deletions.
+- **`trusted`**: Allows configured workspace operations while enforcing path-traversal, symlink/Windows-junction escape checks, `.env`/private-key protection, dangerous-command guardrails, and secret redaction.
+
+### Local Tool Registry (39 Tools)
+- **Filesystem**: `read_file`, `read_multiple_files`, `write_file`, `edit_file`, `apply_patch`, `create_directory`, `list_directory`, `get_file_info`, `move_file`, `delete_file`
+- **Search**: `find_files`, `glob_search`, `grep_search`, `search_code`, `find_symbol`, `find_references`
+- **Workspace**: `get_workspace`, `get_project_structure`, `detect_languages`, `detect_frameworks`, `inspect_dependencies`, `read_project_configuration`
+- **Terminal**: `execute_command`, `get_command_output`, `run_tests`, `run_build`, `run_linter`, `run_formatter`
+- **Git**: `git_status`, `git_diff`, `git_log`, `git_show`, `git_branch`, `git_checkpoint`, `git_restore_checkpoint`
+- **Tasks**: `create_task`, `update_task`, `list_tasks`, `complete_task`
+
+### Upgrade & Troubleshooting
+```bash
+pip install -U volt-ai
+volt doctor
+```
+- **Cold starts / 502**: Run `volt doctor` to verify server health and configure your personal BYOK key with `volt activate`.
+- **Unrelated changes**: Checkpoints only snapshot and restore agent-modified files; pre-existing user edits are preserved.
+
+---
+
 ## 🔄 The BYOK Data Collection Flywheel
 
 VOLT-AI connects model access directly with an automated data collection and fine-tuning flywheel:
@@ -215,7 +259,7 @@ Specify either:
 Run the full automated test suite:
 
 ```bash
-# Run unit & API test suite (181 tests passing, 0 warnings)
+# Run unit & API test suite (206 tests passing, 0 warnings)
 pytest -m "not integration"
 ```
 
