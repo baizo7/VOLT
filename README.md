@@ -7,7 +7,7 @@
 [![Model License: Apache 2.0](https://img.shields.io/badge/Model%20License-Apache%202.0%20%28Open%20Source%29-green.svg)](LICENSE)
 [![Platform License: Proprietary](https://img.shields.io/badge/Platform%20License-Proprietary%20%2F%20Source--Available-red.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-206%20passed%20%28100%25%29-brightgreen.svg)]()
+[![Tests](https://img.shields.io/badge/tests-222%20passed%20%28100%25%29-brightgreen.svg)]()
 [![Cloud Endpoint](https://img.shields.io/badge/Render-Live%20Endpoint-46E3B7.svg)](https://volt-ai-lmgz.onrender.com)
 [![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces%20Demo-blue)](https://huggingface.co/spaces/baizo/volt-ai-studio)
 [![BYOK Architecture](https://img.shields.io/badge/Access-Bring--Your--Own--Key%20%28BYOK%29-orange.svg)]()
@@ -142,19 +142,40 @@ volt doctor                                # Verify Python, Git, SQLite, tools, 
 volt --version                             # Print VOLT-AI 2.0.0
 ```
 
+### Interactive Slash Commands (`volt agent` & `volt chat`)
+```text
+/plan [task]            Switch to read-only planning mode, or plan <task>
+/acceptedit [--save]    Switch to auto_edit mode (auto-approve workspace file edits)
+/auto [--save]          Switch to trusted mode (auto-approve edits & safe commands)
+/ask [--save]           Switch to approval mode (prompt before edits/commands)
+/readonly [--save]      Switch to read_only mode
+/permissions [m]        View or set mode (add --save to persist default)
+/key [api_key]          View or paste/update your provider API key live
+/info / /usage          Show workspace diagnostics, auth tier, or token usage
+/tasks / /diff          View session tasks or git diff
+/checkpoint / /rollback Save or restore non-destructive agent edit checkpoints
+/clear / /exit          Start a new chat (with visual divider) or exit
+```
+
 ### Permission Modes & Security Architecture
 - **`read_only`**: Read/search/inspect only. Blocks all file edits and shell commands.
-- **`approval`** *(default)*: Allows workspace reads/searches; prompts before file modifications, deletions, or commands.
+- **`approval`** *(default)*: Allows workspace reads/searches; shows a **pre-edit unified diff preview** and prompts `[y]es / [n]o / [a]uto-edit` before file modifications, deletions, or commands.
 - **`auto_edit`**: Auto-approves workspace file writes/edits; still prompts for terminal commands and deletions.
 - **`trusted`**: Allows configured workspace operations while enforcing path-traversal, symlink/Windows-junction escape checks, `.env`/private-key protection, dangerous-command guardrails, and secret redaction.
 
-### Local Tool Registry (39 Tools)
+### Local Tool Registry (40 Tools)
 - **Filesystem**: `read_file`, `read_multiple_files`, `write_file`, `edit_file`, `apply_patch`, `create_directory`, `list_directory`, `get_file_info`, `move_file`, `delete_file`
 - **Search**: `find_files`, `glob_search`, `grep_search`, `search_code`, `find_symbol`, `find_references`
 - **Workspace**: `get_workspace`, `get_project_structure`, `detect_languages`, `detect_frameworks`, `inspect_dependencies`, `read_project_configuration`
 - **Terminal**: `execute_command`, `get_command_output`, `run_tests`, `run_build`, `run_linter`, `run_formatter`
 - **Git**: `git_status`, `git_diff`, `git_log`, `git_show`, `git_branch`, `git_checkpoint`, `git_restore_checkpoint`
-- **Tasks**: `create_task`, `update_task`, `list_tasks`, `complete_task`
+- **Tasks & Subagents**: `create_task`, `update_task`, `list_tasks`, `complete_task`, `delegate_subtask`
+
+### Key v2.0 Capabilities
+- **True Upstream SSE Streaming**: Direct token-by-token and `tool_calls` streaming with multi-signal intent routing (`app/coordinator.py`).
+- **AST/Regex Repo Map & Lazy Context**: Indexes key classes, functions, and symbols on Turn 1 while respecting `.gitignore` and `.voltignore`.
+- **SQLite Session Recovery & Responsive `Ctrl+C`**: Interrupt any running request, tool batch, or subprocess cleanly and resume later with `volt resume`.
+- **Terminal UX**: Framed status cards, `ThinkingIndicator` spinners, live streaming subprocess output, `/` tab-completion (`pyreadline3` on Windows), and old-vs-new chat boundary dividers.
 
 ### Upgrade & Troubleshooting
 ```bash
@@ -259,8 +280,11 @@ Specify either:
 Run the full automated test suite:
 
 ```bash
-# Run unit & API test suite (206 tests passing, 0 warnings)
+# Run unit & API test suite (222 tests passing)
 pytest -m "not integration"
+
+# Optional live-LLM benchmark (requires valid API key)
+VOLT_LIVE_TEST=1 OPENROUTER_API_KEY=... pytest tests/test_live_agent.py -m integration
 ```
 
 ---
