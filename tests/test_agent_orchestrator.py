@@ -189,3 +189,38 @@ def test_llm_client_interruptible_by_ctrl_c(monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         client.chat_completion([{"role": "user", "content": "hi"}], stream=False)
     block_evt.set()
+
+
+def test_sse_stream_preserves_extra_content_and_raises_on_error():
+    from cli.llm_client import LLMClient
+
+    client = LLMClient(server_url="http://testserver")
+    lines_ok = [
+        b'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","extra_content":{"google":{"thought_signature":"sig123"}},"function":{"name":"read_file","arguments":"{\\"path\\":\\"a.py\\"}"}}]}}]}\n',
+        b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n',
+        b"data: [DONE]\n",
+    ]
+    res = client._read_sse_stream(lines_ok)
+    assert res.tool_calls[0]["extra_content"]["google"]["thought_signature"] == "sig123"
+
+    lines_err = [
+        b'data: {"error":{"message":"Function call is missing a thought_signature","code":502}}\n',
+        b"data: [DONE]\n",
+    ]
+    with pytest.raises(RuntimeError, match="thought_signature"):
+        client._read_sse_stream(lines_err)
+
+
+def test_orchestrator_empty_response_marks_failed(tmp_path):
+    mock_llm = MagicMock()
+    mock_llm.chat_completion.return_value = LLMResponse(content="", tool_calls=[], finish_reason="stop")
+    orch = AgentOrchestrator(
+        workspace=tmp_path,
+        llm_client=mock_llm,
+        mode="read_only",
+        session_store=SessionStore(tmp_path / "sess.db"),
+        quiet=True,
+    )
+    report = orch.run("Do something", stream=False)
+    assert report["status"] == "failed"
+    assert "empty response" in report["final_answer"].lower()

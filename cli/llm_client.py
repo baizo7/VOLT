@@ -271,6 +271,10 @@ class LLMClient:
             raise err
 
         result: LLMResponse = holder["result"]
+        if result.tokens_in == 0:
+            result.tokens_in = max(1, len(json.dumps(send_messages)) // 4)
+        if result.tokens_out == 0 and (result.content or result.tool_calls):
+            result.tokens_out = max(1, (len(result.content or "") + len(json.dumps(result.tool_calls))) // 4)
 
         # If model didn't support native tools and returned structured JSON text, parse it
         if tools and not result.tool_calls and result.content:
@@ -315,6 +319,11 @@ class LLMClient:
             except json.JSONDecodeError:
                 continue
 
+            if chunk.get("error"):
+                err_obj = chunk["error"]
+                err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+                raise RuntimeError(f"Upstream stream error: {err_msg}")
+
             if chunk.get("usage"):
                 tokens_in = int(chunk["usage"].get("prompt_tokens") or tokens_in)
                 tokens_out = int(chunk["usage"].get("completion_tokens") or tokens_out)
@@ -331,7 +340,7 @@ class LLMClient:
                 for tc in delta.get("tool_calls") or []:
                     idx = int(tc.get("index", 0))
                     if idx not in tc_acc:
-                        tc_acc[idx] = {
+                        entry: Dict[str, Any] = {
                             "id": tc.get("id") or f"call_{uuid.uuid4().hex[:10]}",
                             "type": tc.get("type", "function"),
                             "function": {
@@ -339,9 +348,14 @@ class LLMClient:
                                 "arguments": (tc.get("function") or {}).get("arguments", ""),
                             },
                         }
+                        if "extra_content" in tc:
+                            entry["extra_content"] = tc["extra_content"]
+                        tc_acc[idx] = entry
                     else:
                         if tc.get("id"):
                             tc_acc[idx]["id"] = tc["id"]
+                        if "extra_content" in tc:
+                            tc_acc[idx]["extra_content"] = tc["extra_content"]
                         fn = tc.get("function") or {}
                         if fn.get("name"):
                             tc_acc[idx]["function"]["name"] += fn["name"]

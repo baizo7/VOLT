@@ -254,6 +254,11 @@ class AgentOrchestrator:
 
                 if not llm_resp.tool_calls:
                     final_answer = llm_resp.content
+                    if not (final_answer or "").strip():
+                        status = "failed"
+                        final_answer = "Model returned an empty response without tool calls."
+                    elif not stream and not self.quiet:
+                        print(final_answer)
                     if plan_only:
                         self.session_store.update_session(session_id, plan_text=final_answer)
                     break
