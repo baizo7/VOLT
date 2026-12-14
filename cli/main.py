@@ -1058,10 +1058,23 @@ def cmd_agent(args: argparse.Namespace) -> int:
         print(f"[!] Workspace directory not found: {workspace}", file=sys.stderr)
         return 1
 
-    try:
-        key = _prompt_initial_api_key(cfg, key)
-    except (KeyboardInterrupt, EOFError):
-        return 1
+    local_only = (
+        getattr(args, "local", False) is True
+        or str(cfg.get("local_only", "")).lower() in ("1", "true", "yes")
+        or os.environ.get("VOLT_LOCAL_ONLY", "").lower() in ("1", "true", "yes")
+    )
+    hybrid = (
+        getattr(args, "hybrid", False) is True
+        or str(cfg.get("hybrid", "")).lower() in ("1", "true", "yes")
+    )
+    local_url = getattr(args, "local_url", None) or cfg.get("local_url")
+    local_model = cfg.get("local_model")
+
+    if not local_only:
+        try:
+            key = _prompt_initial_api_key(cfg, key)
+        except (KeyboardInterrupt, EOFError):
+            return 1
 
     mode = _resolve_permission_mode(args, cfg)
     model = getattr(args, "model", None) or cfg.get("default_model") or "VOLT-AI"
@@ -1071,7 +1084,16 @@ def cmd_agent(args: argparse.Namespace) -> int:
     if not prompt and not sys.stdin.isatty():
         prompt = sys.stdin.read().strip()
 
-    client = LLMClient(server_url=server, api_key=key, user=user, project=project)
+    client = LLMClient(
+        server_url=server,
+        api_key=key,
+        user=user,
+        project=project,
+        local_only=local_only,
+        hybrid=hybrid,
+        local_base_url=local_url,
+        local_model=local_model,
+    )
     store = SessionStore()
     orchestrator = AgentOrchestrator(
         workspace=workspace,
@@ -1080,7 +1102,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
         model=model,
         max_steps=max_steps,
         session_store=store,
-        telemetry_server=server,
+        telemetry_server=None if local_only else server,
     )
 
     if prompt:
@@ -1186,6 +1208,12 @@ def _handle_agent_slash(
             _apply_permission_slash("read_only", orchestrator=orchestrator, save=save_flag)
             return "ok"
         orchestrator.run(clean_arg, plan_only=True, stream=True)
+        return "ok"
+    if cmd == "/local":
+        from cli import ui
+        orchestrator.llm_client.local_only = not orchestrator.llm_client.local_only
+        state = "ON (100% localhost)" if orchestrator.llm_client.local_only else "OFF (cloud/hybrid)"
+        print(f"  {ui.cyan('•')} Local-only mode: {ui.yellow(state)}\n")
         return "ok"
     if cmd == "/model":
         if arg:
@@ -1483,9 +1511,35 @@ def cmd_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    """Start, stop, or inspect the 100% local VOLT background proxy daemon."""
+    from cli.local_runtime import get_local_daemon_status, start_local_daemon, stop_local_daemon
+
+    action = getattr(args, "serve_action", "status") or "status"
+    host = getattr(args, "host", "127.0.0.1") or "127.0.0.1"
+    port = int(getattr(args, "port", 8000) or 8000)
+
+    if action == "start":
+        res = start_local_daemon(host=host, port=port)
+        if res.get("already_running"):
+            print(f"[i] Local VOLT daemon already running at {res['url']} (PID {res.get('pid')}).")
+        else:
+            print(f"[+] Started local VOLT daemon at {res['url']} (PID {res.get('pid')}, healthy={res.get('healthy')}).")
+            print(f"    Logs: {res.get('log_file')}")
+        return 0
+    if action == "stop":
+        ok = stop_local_daemon()
+        print("[+] Stopped local VOLT daemon." if ok else "[i] No running local VOLT daemon found.")
+        return 0
+    st = get_local_daemon_status(host=host, port=port)
+    print(f"Local VOLT Daemon: {'RUNNING' if st['running'] else 'STOPPED'} | URL: {st['url']} | Healthy: {st['healthy']} | PID: {st['pid']}")
+    return 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
-    """Diagnose local Python environment, git, SQLite, tools, and server connectivity."""
+    """Diagnose local Python environment, git, SQLite, tools, local runtimes, and server connectivity."""
     import shutil
+    from cli.local_runtime import detect_local_providers, get_local_daemon_status
     from cli.session import SessionStore
     from cli.tools import create_default_registry
 
@@ -1503,6 +1557,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  [✗] Session SQLite:  {exc}")
     reg = create_default_registry()
     print(f"  [✓] Local Tools:     {len(reg.list_tools())} registered")
+
+    daemon = get_local_daemon_status()
+    print(f"  [{'✓' if daemon['running'] else '-'}] Local Daemon:    {daemon['url']} ({'RUNNING' if daemon['running'] else 'stopped'})")
+    local_runtimes = detect_local_providers()
+    if local_runtimes:
+        for rt in local_runtimes:
+            models_preview = ", ".join(rt["models"][:3]) or rt["default_model"]
+            print(f"  [✓] Local Runtime:   {rt['name']} at {rt['base_url']} ({models_preview})")
+    else:
+        print("  [-] Local Runtimes:  None detected on localhost (Ollama 11434 / LM Studio 1234 / vLLM 8080)")
 
     try:
         req = urllib.request.Request(f"{server.rstrip('/')}/health", method="GET")
@@ -1776,6 +1840,9 @@ def main() -> int:
     p_agent.add_argument("--read-only", action="store_true", help="Run in read-only inspection mode")
     p_agent.add_argument("--auto-edit", action="store_true", help="Automatically approve workspace file edits")
     p_agent.add_argument("--trusted", action="store_true", help="Trusted workspace mode")
+    p_agent.add_argument("--local", action="store_true", help="100% local-only mode (Ollama/LM Studio/vLLM/local daemon; zero cloud calls)")
+    p_agent.add_argument("--hybrid", action="store_true", help="Hybrid mode: fail over to local runtime when offline or handling sensitive files")
+    p_agent.add_argument("--local-url", help="Custom local OpenAI-compatible URL (e.g. http://127.0.0.1:11434/v1)")
     p_agent.add_argument("--model", default="VOLT-AI", help="Model or specialist (default: VOLT-AI)")
     p_agent.add_argument("--max-steps", type=int, default=25, help="Max agent iterations (default: 25)")
     p_agent.add_argument("--server", help="VOLT-AI server URL")
@@ -1830,6 +1897,12 @@ def main() -> int:
 
     # doctor
     subparsers.add_parser("doctor", help="Diagnose local environment, tools, git, and server health")
+
+    # serve (local background proxy daemon)
+    p_serve = subparsers.add_parser("serve", help="Manage 100% local VOLT background proxy daemon (localhost:8000)")
+    p_serve.add_argument("serve_action", nargs="?", choices=["start", "stop", "status"], default="status", help="Action: start | stop | status")
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_serve.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
 
     # activate
     p_act = subparsers.add_parser("activate", help="Configure and activate VOLT-AI in this terminal")
@@ -1917,6 +1990,7 @@ def main() -> int:
         "permissions": cmd_permissions,
         "config": cmd_config,
         "doctor": cmd_doctor,
+        "serve": cmd_serve,
         "code": cmd_code,
         "ask": cmd_code,
         "run": cmd_code,
@@ -1942,7 +2016,7 @@ def main_coder() -> int:
     """Dedicated entry point for 'volt-coder' and 'observer-coder' command line executables."""
     recognized = {
         "agent", "plan", "resume", "sessions", "status", "diff", "rollback",
-        "permissions", "config", "doctor", "code", "ask", "run", "chat",
+        "permissions", "config", "doctor", "serve", "code", "ask", "run", "chat",
         "models", "specialists", "activate", "usage", "stats", "dashboard",
         "docs", "install", "test", "env", "--help", "-h", "--version", "-v",
     }

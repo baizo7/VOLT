@@ -209,19 +209,23 @@ class AgentOrchestrator:
                 # Retry transient network errors up to 2 times
                 llm_resp: Optional[LLMResponse] = None
                 last_exc: Optional[Exception] = None
+                sensitive_ctx = (self.workspace / ".volt-ai-private").exists() or self.policy.allow_sensitive
                 if indicator is not None:
                     indicator.start()
                 try:
                     for attempt in range(3):
                         try:
-                            llm_resp = self.llm_client.chat_completion(
-                                messages=compact_msgs,
-                                model=self.model,
-                                tools=tools_schema,
-                                role_hint=role_hint,
-                                stream=stream,
-                                on_token=_stream_printer if stream else None,
-                            )
+                            call_kwargs: Dict[str, Any] = {
+                                "messages": compact_msgs,
+                                "model": self.model,
+                                "tools": tools_schema,
+                                "role_hint": role_hint,
+                                "stream": stream,
+                                "on_token": _stream_printer if stream else None,
+                            }
+                            if sensitive_ctx:
+                                call_kwargs["sensitive_context"] = True
+                            llm_resp = self.llm_client.chat_completion(**call_kwargs)
                             break
                         except Exception as exc:
                             last_exc = exc

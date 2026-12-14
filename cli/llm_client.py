@@ -149,12 +149,63 @@ class LLMClient:
         user: Optional[str] = None,
         project: Optional[str] = None,
         timeout: int = 180,
+        local_only: bool = False,
+        hybrid: bool = False,
+        local_base_url: Optional[str] = None,
+        local_model: Optional[str] = None,
     ) -> None:
         self.server_url = server_url.rstrip("/")
         self.api_key = api_key
         self.user = user or "cli-agent"
         self.project = project or "volt-agent"
         self.timeout = timeout
+        self.local_only = local_only
+        self.hybrid = hybrid
+        self.local_base_url = local_base_url.rstrip("/") if local_base_url else None
+        self.local_model = local_model
+
+    def _resolve_target_endpoint(self, model: str, sensitive_context: bool = False) -> Tuple[str, str, bool]:
+        """
+        Return (chat_completions_url, wire_model, is_local_route).
+        Enforces strict local-only routing when local_only=True, or hybrid failover
+        when offline or handling sensitive/proprietary context.
+        """
+        from cli.local_runtime import resolve_local_endpoint
+
+        def _local_url_and_model() -> Optional[Tuple[str, str]]:
+            if self.local_base_url:
+                base = self.local_base_url
+                url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
+                return url, (self.local_model or model)
+            ep = resolve_local_endpoint(custom_model=self.local_model)
+            if ep:
+                base = ep["base_url"].rstrip("/")
+                url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
+                m = ep["model"] if model == "VOLT-AI" else model
+                return url, m
+            return None
+
+        if self.local_only or sensitive_context:
+            local_res = _local_url_and_model()
+            if local_res:
+                return local_res[0], local_res[1], True
+            if self.local_only:
+                raise RuntimeError(
+                    "Local-only mode is active, but no local LLM runtime (Ollama/LM Studio/vLLM/VOLT daemon) was found. "
+                    "Start Ollama or run 'volt serve start'."
+                )
+            if sensitive_context:
+                raise RuntimeError(
+                    "Sensitive workspace context requires a local LLM runtime; refusing remote cloud transmission."
+                )
+
+        if self.hybrid:
+            if not self.warmup_server(timeout_sec=2.0):
+                local_res = _local_url_and_model()
+                if local_res:
+                    return local_res[0], local_res[1], True
+
+        return f"{self.server_url}/v1/chat/completions", model, False
 
     def warmup_server(self, timeout_sec: float = 10.0) -> bool:
         """Best-effort health ping to wake sleeping cloud instances before agent execution."""
@@ -175,8 +226,10 @@ class LLMClient:
         temperature: float = 0.2,
         stream: bool = True,
         on_token: Optional[Callable[[str], None]] = None,
+        sensitive_context: bool = False,
     ) -> LLMResponse:
-        caps = get_client_model_capabilities(model)
+        url, wire_model, is_local_route = self._resolve_target_endpoint(model, sensitive_context=sensitive_context)
+        caps = get_client_model_capabilities("local/" if is_local_route else wire_model)
         use_native_tools = bool(tools and caps.get("native_tools", True))
 
         send_messages = list(messages)
@@ -191,7 +244,7 @@ class LLMClient:
                 send_messages.insert(0, {"role": "system", "content": fb_instr})
 
         payload: Dict[str, Any] = {
-            "model": model,
+            "model": wire_model,
             "messages": send_messages,
             "temperature": temperature,
             "stream": stream,
@@ -209,10 +262,9 @@ class LLMClient:
         }
         if role_hint:
             headers["X-Volt-Role"] = role_hint
-        if self.api_key:
+        if self.api_key and not is_local_route:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        url = f"{self.server_url}/v1/chat/completions"
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
