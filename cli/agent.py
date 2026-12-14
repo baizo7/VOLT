@@ -294,8 +294,10 @@ class AgentOrchestrator:
                     messages.append(nudge_msg)
                     self.session_store.append_message(session_id, len(messages) - 1, nudge_msg)
 
-                # Snapshot files before first mutating tool if not yet checkpointed
-                if not all_read_only and not checkpoint_id:
+                # Snapshot files before first file-mutating tool if not yet checkpointed
+                file_mutating_tools = {"write_file", "edit_file", "apply_patch", "move_file", "delete_file"}
+                has_file_mutation = any(t_name in file_mutating_tools for _, t_name, _ in parsed_calls)
+                if has_file_mutation and not checkpoint_id:
                     target_files = [str(a.get("path")) for _, _, a in parsed_calls if isinstance(a, dict) and a.get("path")]
                     for rel in target_files:
                         try:

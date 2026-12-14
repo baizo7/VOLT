@@ -158,7 +158,10 @@ async def test_pgvector_live_integration():
     import asyncpg
 
     db_url = os.environ.get("DATABASE_URL", "postgresql://observer:observer_secret_pw_123@127.0.0.1:5432/observer")
-    pool = await asyncpg.create_pool(db_url, min_size=1, max_size=2)
+    try:
+        pool = await asyncpg.create_pool(db_url, min_size=1, max_size=2)
+    except Exception as exc:
+        pytest.skip(f"PostgreSQL not reachable at {db_url}: {exc}")
     try:
         # Create a test task first
         test_task_id = "test_vec_task_001"

@@ -4,6 +4,7 @@ VOLT-AI 2.0 Local Terminal & Verification Tools.
 Implements execute_command, get_command_output, run_tests,
 run_build, run_linter, and run_formatter on the local machine.
 """
+import importlib.util
 import os
 import subprocess
 import sys
@@ -186,8 +187,12 @@ def _run_linter_handler(args: Dict[str, Any], ctx: ToolContext) -> ToolResult:
             cmd = "npm run lint"
         elif (root / "Cargo.toml").exists():
             cmd = "cargo clippy"
-        else:
+        elif importlib.util.find_spec("ruff") is not None:
             cmd = f'"{sys.executable}" -m ruff check .'
+        elif importlib.util.find_spec("flake8") is not None:
+            cmd = f'"{sys.executable}" -m flake8 .'
+        else:
+            cmd = f'"{sys.executable}" -m compileall -q .'
     return _run_subprocess(cmd, root, timeout_sec=90, tool_name="run_linter")
 
 
@@ -199,8 +204,12 @@ def _run_formatter_handler(args: Dict[str, Any], ctx: ToolContext) -> ToolResult
             cmd = "npx prettier --check ."
         elif (root / "Cargo.toml").exists():
             cmd = "cargo fmt --check"
-        else:
+        elif importlib.util.find_spec("ruff") is not None:
             cmd = f'"{sys.executable}" -m ruff format --check .'
+        elif importlib.util.find_spec("black") is not None:
+            cmd = f'"{sys.executable}" -m black --check .'
+        else:
+            return ToolResult("run_formatter", True, "No Python formatter (ruff/black) installed; skipped formatting check.")
     return _run_subprocess(cmd, root, timeout_sec=90, tool_name="run_formatter")
 
 
