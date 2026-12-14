@@ -43,6 +43,11 @@ server = [
     "pgvector>=0.2.5",
     "slowapi>=0.1.9"
 ]
+otel = [
+    "opentelemetry-api>=1.25.0",
+    "opentelemetry-sdk>=1.25.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.25.0",
+]
 
 [project.scripts]
 volt = "cli.main:main"

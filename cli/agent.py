@@ -8,9 +8,11 @@ evaluate progress -> verify -> report.
 """
 import hashlib
 import json
+import sys
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -21,6 +23,12 @@ from cli.security import SecurityPolicy, wrap_untrusted_content
 from cli.session import SessionStore
 from cli.tools import ToolContext, ToolRegistry, ToolResult, create_default_registry
 from cli.tools.git_tools import create_workspace_checkpoint
+
+try:
+    from app.otel import SPAN_KIND_INTERNAL, start_span
+except ImportError:  # pragma: no cover - standalone CLI fallback
+    SPAN_KIND_INTERNAL = 1
+    from contextlib import nullcontext as start_span  # type: ignore
 
 AGENT_SYSTEM_PROMPT = """You are VOLT-AI 2.0, an autonomous, production-grade software engineering agent.
 You operate directly inside the user's authorized local workspace via structured tool calls.
@@ -185,6 +193,19 @@ class AgentOrchestrator:
         tools_schema = self.registry.to_openai_tools(read_only_only=read_only_only)
         seen_calls: Dict[str, int] = {}
 
+        run_stack = ExitStack()
+        run_span = run_stack.enter_context(
+            start_span(
+                "volt.agent.run",
+                kind=SPAN_KIND_INTERNAL,
+                attributes={
+                    "volt.session_id": session_id,
+                    "volt.model": self.model,
+                    "volt.permission_mode": self.policy.mode,
+                    "volt.plan_only": bool(plan_only),
+                },
+            )
+        )
         try:
             for step in range(1, self.max_steps + 1):
                 if (time.perf_counter() - t_start) > self.max_duration_sec:
@@ -354,6 +375,17 @@ class AgentOrchestrator:
 
                 for (tc_id, t_name, t_args), res in zip(parsed_calls, results):
                     tool_calls_count += 1
+                    with start_span(
+                        "volt.tool.execute",
+                        kind=SPAN_KIND_INTERNAL,
+                        attributes={
+                            "volt.tool.name": t_name,
+                            "volt.tool.ok": bool(res.ok),
+                            "volt.tool.duration_ms": int(res.duration_ms),
+                        },
+                    ) as tool_span:
+                        if not res.ok and res.error and hasattr(tool_span, "set_error"):
+                            tool_span.set_error(res.error)
                     self.session_store.record_tool_call(
                         session_id, t_name, t_args, res.ok, res.output, res.error, res.duration_ms
                     )
@@ -392,11 +424,28 @@ class AgentOrchestrator:
         except KeyboardInterrupt:
             status = "cancelled"
             final_answer = "Task interrupted by user. Resume anytime with 'volt resume'."
+            if hasattr(run_span, "set_error"):
+                run_span.set_error("KeyboardInterrupt")
+        except BaseException:
+            run_stack.__exit__(*sys.exc_info())
+            raise
 
         if status == "completed" and modified_files and verification_status == "unverified":
             verification_status = "unverified_edits"
         elif status == "completed" and verification_status == "verified_fail":
             status = "partial"
+
+        if hasattr(run_span, "set_attributes"):
+            run_span.set_attributes({
+                "volt.status": status,
+                "volt.verification": verification_status,
+                "volt.iterations": iterations,
+                "volt.tool_calls": tool_calls_count,
+                "volt.tokens.input": tokens_in,
+                "volt.tokens.output": tokens_out,
+                "volt.duration_sec": round(time.perf_counter() - t_start, 2),
+            })
+        run_stack.close()
 
         self.session_store.update_session(
             session_id,

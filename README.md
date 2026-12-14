@@ -2,12 +2,14 @@
 
 **Standalone Multi-Model Agentic Coding Engine, Router & Observability Platform**
 
+![VOLT-AI 2.0 Terminal Demo](assets/volt-demo.gif)
+
 [![PyPI Version](https://img.shields.io/badge/pypi-v2.0.0-blue.svg)](https://pypi.org/project/volt-ai/)
 [![Author: Baizo](https://img.shields.io/badge/Author-Baizo%20%28S%20Sanjai%29-blue.svg)](https://github.com/baizo7)
 [![Model License: Apache 2.0](https://img.shields.io/badge/Model%20License-Apache%202.0%20%28Open%20Source%29-green.svg)](LICENSE)
 [![Platform License: Proprietary](https://img.shields.io/badge/Platform%20License-Proprietary%20%2F%20Source--Available-red.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-222%20passed%20%28100%25%29-brightgreen.svg)]()
+[![Tests](https://img.shields.io/badge/tests-235%20passed-brightgreen.svg)]()
 [![Cloud Endpoint](https://img.shields.io/badge/Render-Live%20Endpoint-46E3B7.svg)](https://volt-ai-lmgz.onrender.com)
 [![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces%20Demo-blue)](https://huggingface.co/spaces/baizo/volt-ai-studio)
 [![BYOK Architecture](https://img.shields.io/badge/Access-Bring--Your--Own--Key%20%28BYOK%29-orange.svg)]()
@@ -187,45 +189,36 @@ volt doctor
 
 ---
 
-## 🔄 The BYOK Data Collection Flywheel
+## 🏗️ Visual Architecture & Multi-Model Routing
 
-VOLT-AI connects model access directly with an automated data collection and fine-tuning flywheel:
+VOLT-AI 2.0 combines a **local 40-tool agentic CLI** with a **multi-model specialist router** and **opt-in OpenTelemetry tracing**:
 
+```mermaid
+flowchart LR
+    User["Developer / CLI / IDE<br/>(volt agent, Cursor, Aider)"] -->|"W3C traceparent + BYOK"| Router
+    User -->|"Local-First Mode"| LocalLLM["Local Ollama / vLLM<br/>(localhost:11434)"]
+    subgraph Engine["⚡ VOLT-AI 2.0 Coordination Engine"]
+        Router["Rate Limiter &<br/>Tier Gatekeeper"] --> Intent["Intent & Complexity<br/>Router"]
+        Intent -->|"Routine Code"| Fast["Fast Coder<br/>(Qwen2.5-Coder)"]
+        Intent -->|"Architecture / Debug"| Reason["Two-Pass Pipeline<br/>DeepSeek-R1 ➔ Coder"]
+        Intent -->|"UI / Screenshots"| Vision["Vision Specialist<br/>(Qwen2-VL)"]
+        Fast & Reason & Vision --> Scrub["Zero-Leak Secret<br/>Redaction"]
+    end
+    Scrub -->|"Scrubbed Metrics"| DB[("PostgreSQL + pgvector<br/>SFT / DPO Flywheel")]
+    Engine -.->|"OTLP/HTTP JSON<br/>(Opt-in)"| OTel["Grafana / Datadog /<br/>Langfuse / Phoenix"]
 ```
-┌─────────────────────────────────┐
-│   Developer / External User     │
-│   (Terminal CLI, Cursor, etc.)  │
-└────────────────┬────────────────┘
-                 │
-                 │ 1. Supplies personal provider API key or uses free community tier
-                 │    via 'volt activate' or 'Authorization: Bearer <your-key>'
-                 ▼
-┌────────────────────────────────────────────────────────────────────────┐
-│                        ⚡ VOLT-AI Engine                               │
-│                                                                        │
-│ 2. Rate Limiting & Tier Gatekeeper: Enforces burst quotas.              │
-│    (10 req/min for IP, 30 req/min for portal, 120 req/min for BYOK).   │
-│                                                                        │
-│ 3. Intent Analysis: Routes request to optimal specialists:             │
-│    • 'fast_coding': Qwen2.5-Coder                                      │
-│    • 'two_pass_reasoning': DeepSeek-R1 (Plan) -> Qwen-Coder (Code)     │
-│    • 'vision': Qwen2-VL (Screenshot / UI Analysis)                     │
-│                                                                        │
-│ 4. Zero-Leak Redaction: Strips API keys, passwords, and tokens.        │
-│                                                                        │
-│ 5. Data Collection: Records scrubbed prompts, generated code, latency, │
-│    and session metrics to PostgreSQL (llm_calls table).                │
-└────────────────┬───────────────────────────────────────────────────────┘
-                 │
-                 ▼
-┌────────────────────────────────────────────────────────────────────────┐
-│                   Continuous Learning Pipeline                         │
-│                                                                        │
-│ • POST /admin/export-dataset: Automatically exports SFT and DPO pairs. │
-│ • training/train_lora.py: Fine-tunes future open-weight VOLT models   │
-│   directly on real-world developer interactions!                       │
-└────────────────────────────────────────────────────────────────────────┘
-```
+
+### Cost & Latency Optimization Strategy
+
+Instead of sending every prompt to an expensive frontier reasoning model, VOLT-AI routes each turn to the smallest specialist capable of solving it:
+
+| Workload Type | Routed Track | Specialist(s) Used | Why It Saves Cost & Latency |
+| :--- | :--- | :--- | :--- |
+| **Simple Edits / Boilerplate** | `fast_coding` | `Qwen2.5-Coder` (or local Ollama) | Single fast pass; avoids reasoning-token overhead |
+| **Complex Architecture / Bugs** | `two_pass_reasoning` | `DeepSeek-R1` (plan) ➔ `Qwen2.5-Coder` (code) | Uses deep reasoning only for planning, cheap coder for syntax |
+| **Math / Optimization** | `math_reasoning` | `Qwen2.5-Math` ➔ `Coder` | Dedicated math specialist prevents logic loops |
+| **UI / Mockup to Code** | `vision` | `Qwen2-VL` | Direct multimodal inspection without manual HTML description |
+| **Offline / Proprietary Code** | `local_first` | Local Ollama / vLLM / LM Studio | Zero external network egress, zero API cost |
 
 ---
 
@@ -272,6 +265,7 @@ Specify either:
 - **Interactive Dashboard**: `https://volt-ai-lmgz.onrender.com/dashboard`
 - **Health Check**: `https://volt-ai-lmgz.onrender.com/health`
 - **API Models Catalog**: `https://volt-ai-lmgz.onrender.com/v1/models`
+- **OpenTelemetry (Opt-In OTLP/HTTP JSON)**: Set `OTEL_EXPORTER_OTLP_ENDPOINT` (e.g. `http://localhost:4318`) and optional `OTEL_EXPORTER_OTLP_HEADERS` to stream `volt.agent.run`, `volt.tool.execute`, `volt.coordinate_request`, and `volt.specialist.call` traces to Grafana Tempo, Datadog, Langfuse, or Arize Phoenix.
 
 ---
 
@@ -280,7 +274,7 @@ Specify either:
 Run the full automated test suite:
 
 ```bash
-# Run unit & API test suite (222 tests passing)
+# Run unit & API test suite (235 tests passing, 5 live integration skipped)
 pytest -m "not integration"
 
 # Optional live-LLM benchmark (requires valid API key)

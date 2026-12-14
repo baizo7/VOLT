@@ -268,6 +268,11 @@ async def lifespan(app):
         await client.aclose()
     if pool:
         await pool.close()
+    try:
+        from app.otel import get_exporter
+        get_exporter().flush(timeout_sec=1.5)
+    except Exception:
+        pass
 
 
 def get_client_ip(request: Request) -> str:

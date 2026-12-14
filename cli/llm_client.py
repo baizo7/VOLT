@@ -15,6 +15,16 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+try:
+    from app.otel import SPAN_KIND_CLIENT, current_traceparent, start_span
+except ImportError:  # pragma: no cover - standalone CLI fallback
+    SPAN_KIND_CLIENT = 3
+
+    def current_traceparent() -> Optional[str]:
+        return None
+
+    from contextlib import nullcontext as start_span  # type: ignore
+
 
 MODEL_CAPABILITY_REGISTRY: Dict[str, Dict[str, Any]] = {
     "VOLT-AI": {"native_tools": True, "structured_json": True, "vision": True, "streaming": True, "context_window": 128000},
@@ -265,68 +275,92 @@ class LLMClient:
         if self.api_key and not is_local_route:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
+        with start_span(
+            "volt.llm.request",
+            kind=SPAN_KIND_CLIENT,
+            attributes={
+                "volt.model": wire_model,
+                "volt.role_hint": role_hint or "",
+                "volt.stream": bool(stream),
+                "volt.local_route": bool(is_local_route),
+            },
+        ) as span:
+            tp = current_traceparent()
+            if tp:
+                headers["traceparent"] = tp
 
-        # Execute blocking socket I/O in a daemon thread so main thread remains
-        # immediately interruptible by Ctrl+C (KeyboardInterrupt) on Windows.
-        done_evt = threading.Event()
-        holder: Dict[str, Any] = {}
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
 
-        def _worker() -> None:
+            # Execute blocking socket I/O in a daemon thread so main thread remains
+            # immediately interruptible by Ctrl+C (KeyboardInterrupt) on Windows.
+            done_evt = threading.Event()
+            holder: Dict[str, Any] = {}
+
+            def _worker() -> None:
+                try:
+                    with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                        specialist = resp.headers.get("x-volt-specialists") or ""
+                        track = resp.headers.get("x-volt-track") or ""
+                        if stream:
+                            res_obj = self._read_sse_stream(resp, on_token=on_token, cancel_event=done_evt)
+                        else:
+                            raw = json.loads(resp.read().decode("utf-8"))
+                            choice = (raw.get("choices") or [{}])[0]
+                            msg = choice.get("message") or {}
+                            usage = raw.get("usage") or {}
+                            res_obj = LLMResponse(
+                                content=msg.get("content") or "",
+                                tool_calls=msg.get("tool_calls") or [],
+                                finish_reason=choice.get("finish_reason") or "stop",
+                                tokens_in=int(usage.get("prompt_tokens") or 0),
+                                tokens_out=int(usage.get("completion_tokens") or 0),
+                            )
+                        res_obj.specialist = specialist
+                        res_obj.track = track
+                        holder["result"] = res_obj
+                except BaseException as exc:
+                    holder["error"] = exc
+                finally:
+                    done_evt.set()
+
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    specialist = resp.headers.get("x-volt-specialists") or ""
-                    track = resp.headers.get("x-volt-track") or ""
-                    if stream:
-                        res_obj = self._read_sse_stream(resp, on_token=on_token, cancel_event=done_evt)
-                    else:
-                        raw = json.loads(resp.read().decode("utf-8"))
-                        choice = (raw.get("choices") or [{}])[0]
-                        msg = choice.get("message") or {}
-                        usage = raw.get("usage") or {}
-                        res_obj = LLMResponse(
-                            content=msg.get("content") or "",
-                            tool_calls=msg.get("tool_calls") or [],
-                            finish_reason=choice.get("finish_reason") or "stop",
-                            tokens_in=int(usage.get("prompt_tokens") or 0),
-                            tokens_out=int(usage.get("completion_tokens") or 0),
-                        )
-                    res_obj.specialist = specialist
-                    res_obj.track = track
-                    holder["result"] = res_obj
-            except BaseException as exc:
-                holder["error"] = exc
-            finally:
+                while not done_evt.wait(timeout=0.05):
+                    pass
+            except KeyboardInterrupt:
                 done_evt.set()
+                raise
 
-        t = threading.Thread(target=_worker, daemon=True)
-        t.start()
-        try:
-            while not done_evt.wait(timeout=0.05):
-                pass
-        except KeyboardInterrupt:
-            done_evt.set()
-            raise
+            if "error" in holder:
+                err = holder["error"]
+                if hasattr(span, "set_error"):
+                    span.set_error(str(err))
+                if isinstance(err, urllib.error.HTTPError):
+                    err_body = err.read().decode("utf-8", errors="replace")
+                    if err.code in (401, 502) and "key" in err_body.lower():
+                        err_body += " | Tip: Run '/key <your-key>' or 'volt activate' to attach your BYOK provider key."
+                    raise RuntimeError(f"HTTP {err.code}: {err_body}") from err
+                raise err
 
-        if "error" in holder:
-            err = holder["error"]
-            if isinstance(err, urllib.error.HTTPError):
-                err_body = err.read().decode("utf-8", errors="replace")
-                if err.code in (401, 502) and "key" in err_body.lower():
-                    err_body += " | Tip: Run '/key <your-key>' or 'volt activate' to attach your BYOK provider key."
-                raise RuntimeError(f"HTTP {err.code}: {err_body}") from err
-            raise err
-
-        result: LLMResponse = holder["result"]
-        if result.tokens_in == 0:
-            result.tokens_in = max(1, len(json.dumps(send_messages)) // 4)
-        if result.tokens_out == 0 and (result.content or result.tool_calls):
-            result.tokens_out = max(1, (len(result.content or "") + len(json.dumps(result.tool_calls))) // 4)
+            result: LLMResponse = holder["result"]
+            if result.tokens_in == 0:
+                result.tokens_in = max(1, len(json.dumps(send_messages)) // 4)
+            if result.tokens_out == 0 and (result.content or result.tool_calls):
+                result.tokens_out = max(1, (len(result.content or "") + len(json.dumps(result.tool_calls))) // 4)
+            if hasattr(span, "set_attributes"):
+                span.set_attributes({
+                    "volt.specialist": result.specialist,
+                    "volt.track": result.track,
+                    "volt.tokens.input": result.tokens_in,
+                    "volt.tokens.output": result.tokens_out,
+                    "volt.finish_reason": result.finish_reason,
+                })
 
         # If model didn't support native tools and returned structured JSON text, parse it
         if tools and not result.tool_calls and result.content:

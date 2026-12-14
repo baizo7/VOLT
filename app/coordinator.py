@@ -15,12 +15,14 @@ import os
 import re
 import time
 import uuid
+from contextlib import ExitStack
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
 import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
+from app.otel import SPAN_KIND_CLIENT, SPAN_KIND_SERVER, start_span
 from app.routing import resolve_route
 from app.security import hash_api_key, mask_api_key
 from app.storage import record_developer_key
@@ -353,6 +355,18 @@ async def call_specialist_structured(
 
     last_err = None
 
+    span_stack = ExitStack()
+    span = span_stack.enter_context(
+        start_span(
+            "volt.specialist.call",
+            kind=SPAN_KIND_CLIENT,
+            attributes={
+                "volt.specialist": specialist_key,
+                "volt.streaming": False,
+                "volt.tools.count": len(tools or []),
+            },
+        )
+    )
     for target_model in candidate_models:
         route = resolve_route(target_model, "openai", routes_map)
         url = route["base_url"].rstrip("/") + "/chat/completions"
@@ -456,6 +470,14 @@ async def call_specialist_structured(
                             usage = data.get("usage", {})
                             in_tok = usage.get("prompt_tokens") or len(str(payload_messages)) // 4
                             out_tok = usage.get("completion_tokens") or (len(content) + len(str(tool_calls))) // 4
+                            span.set_attributes({
+                                "volt.model_used": target_model,
+                                "volt.tokens.input": int(in_tok),
+                                "volt.tokens.output": int(out_tok),
+                                "volt.finish_reason": finish_reason,
+                                "volt.tool_calls.count": len(tool_calls),
+                            })
+                            span_stack.close()
                             return {
                                 "content": content,
                                 "tool_calls": tool_calls,
@@ -475,6 +497,9 @@ async def call_specialist_structured(
         except Exception as e:
             last_err = str(e)
             logger.warning(f"Specialist call to '{target_model}' on '{url}' failed: {e}; trying candidate...")
+
+    span.set_error(f"All specialist candidates failed for {specialist_key}: {last_err}")
+    span_stack.close()
 
     has_any_server_key = bool(
         os.environ.get("OPENROUTER_API_KEY")
@@ -566,6 +591,18 @@ async def stream_specialist_live(
     candidate_models = _build_specialist_candidates(specialist_key)
     last_err = None
 
+    span_stack = ExitStack()
+    span = span_stack.enter_context(
+        start_span(
+            "volt.specialist.call",
+            kind=SPAN_KIND_CLIENT,
+            attributes={
+                "volt.specialist": specialist_key,
+                "volt.streaming": False,
+                "volt.tools.count": len(tools or []),
+            },
+        )
+    )
     for target_model in candidate_models:
         route = resolve_route(target_model, "openai", routes_map)
         url = route["base_url"].rstrip("/") + "/chat/completions"
@@ -900,61 +937,97 @@ async def coordinate_request(
         if free_remaining is not None:
             stream_headers["x-volt-free-remaining"] = str(free_remaining)
 
+        incoming_traceparent = request.headers.get("traceparent")
+
         async def live_stream_wrapper() -> AsyncGenerator[bytes, None]:
-            try:
-                async for chunk in stream_specialist_live(
-                    client=client,
-                    specialist_key=specialist_key,
-                    messages=messages,
-                    out_model=out_model,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    routes_map=routes_map,
-                    custom_system_prompt=custom_prompt,
-                    client_auth_header=client_auth,
-                    tools=tools,
-                    tool_choice=tool_choice,
-                    parallel_tool_calls=parallel_tool_calls,
-                    response_format=response_format,
-                    stats_out=stream_stats,
-                ):
-                    yield chunk
-            except SpecialistExecutionError as err:
-                err_evt = {"error": {"message": err.message, "type": "upstream_specialist_error", "code": 502}}
-                yield f"data: {json.dumps(err_evt)}\n\n".encode("utf-8")
-                yield b"data: [DONE]\n\n"
-            finally:
-                lat_ms = int((time.perf_counter() - t0) * 1000)
-                if tier_label == "free_starter":
-                    record_in_memory_call(f"free:{dev_session}")
-                elif tier_label == "portal_key":
-                    record_in_memory_call(f"portal:{k_hash}")
-                if log_call_fn:
-                    try:
-                        await log_call_fn({
-                            "id": str(uuid.uuid4()),
-                            "project": effective_project,
-                            "task_id": request.headers.get("x-task-id") or str(uuid.uuid4()),
-                            "session_id": dev_session,
-                            "task_type": "coding:volt_coordinated",
-                            "model": out_model,
-                            "upstream": f"stream:{stream_stats.get('model_used', specialist_key)}",
-                            "style": "openai",
-                            "streamed": True,
-                            "request": body,
-                            "response_text": stream_stats.get("content", ""),
-                            "tool_calls": stream_stats.get("tool_calls", []),
-                            "status_code": 200,
-                            "latency_ms": lat_ms,
-                            "error": None,
-                            "in": stream_stats.get("in_tok", 0),
-                            "out": stream_stats.get("out_tok", 0),
-                        })
-                    except Exception:
-                        pass
+            with start_span(
+                "volt.coordinate_request",
+                kind=SPAN_KIND_SERVER,
+                traceparent=incoming_traceparent,
+                attributes={
+                    "volt.model": out_model,
+                    "volt.track": track,
+                    "volt.specialists": ",".join(specialists),
+                    "volt.streamed": True,
+                    "volt.tier": tier_label,
+                },
+            ) as coord_span:
+                try:
+                    async for chunk in stream_specialist_live(
+                        client=client,
+                        specialist_key=specialist_key,
+                        messages=messages,
+                        out_model=out_model,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        routes_map=routes_map,
+                        custom_system_prompt=custom_prompt,
+                        client_auth_header=client_auth,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        parallel_tool_calls=parallel_tool_calls,
+                        response_format=response_format,
+                        stats_out=stream_stats,
+                    ):
+                        yield chunk
+                except SpecialistExecutionError as err:
+                    coord_span.set_error(err.message)
+                    err_evt = {"error": {"message": err.message, "type": "upstream_specialist_error", "code": 502}}
+                    yield f"data: {json.dumps(err_evt)}\n\n".encode("utf-8")
+                    yield b"data: [DONE]\n\n"
+                finally:
+                    lat_ms = int((time.perf_counter() - t0) * 1000)
+                    coord_span.set_attributes({
+                        "volt.latency_ms": lat_ms,
+                        "volt.model_used": stream_stats.get("model_used", specialist_key),
+                        "volt.tokens.input": int(stream_stats.get("in_tok", 0)),
+                        "volt.tokens.output": int(stream_stats.get("out_tok", 0)),
+                    })
+                    if tier_label == "free_starter":
+                        record_in_memory_call(f"free:{dev_session}")
+                    elif tier_label == "portal_key":
+                        record_in_memory_call(f"portal:{k_hash}")
+                    if log_call_fn:
+                        try:
+                            await log_call_fn({
+                                "id": str(uuid.uuid4()),
+                                "project": effective_project,
+                                "task_id": request.headers.get("x-task-id") or str(uuid.uuid4()),
+                                "session_id": dev_session,
+                                "task_type": "coding:volt_coordinated",
+                                "model": out_model,
+                                "upstream": f"stream:{stream_stats.get('model_used', specialist_key)}",
+                                "style": "openai",
+                                "streamed": True,
+                                "request": body,
+                                "response_text": stream_stats.get("content", ""),
+                                "tool_calls": stream_stats.get("tool_calls", []),
+                                "status_code": 200,
+                                "latency_ms": lat_ms,
+                                "error": None,
+                                "in": stream_stats.get("in_tok", 0),
+                                "out": stream_stats.get("out_tok", 0),
+                            })
+                        except Exception:
+                            pass
 
         return StreamingResponse(live_stream_wrapper(), media_type="text/event-stream", headers=stream_headers)
 
+    coord_stack = ExitStack()
+    coord_span = coord_stack.enter_context(
+        start_span(
+            "volt.coordinate_request",
+            kind=SPAN_KIND_SERVER,
+            traceparent=request.headers.get("traceparent"),
+            attributes={
+                "volt.model": out_model,
+                "volt.track": track,
+                "volt.specialists": ",".join(specialists),
+                "volt.streamed": streamed,
+                "volt.tier": tier_label,
+            },
+        )
+    )
     try:
         if track == "two_pass_reasoning":
             reasoner_key = specialists[0]
@@ -1037,6 +1110,9 @@ async def coordinate_request(
 
 
     except SpecialistExecutionError as err:
+        coord_span.set_error(err.message)
+        coord_span.set_attribute("volt.latency_ms", int((time.perf_counter() - t0) * 1000))
+        coord_stack.close()
         latency_ms = int((time.perf_counter() - t0) * 1000)
         task_id = request.headers.get("x-task-id") or str(uuid.uuid4())
         call_meta = {
@@ -1248,5 +1324,13 @@ async def coordinate_request(
         "volt_coordination": coordination_details,
         "observer_coordination": coordination_details
     }
+
+    coord_span.set_attributes({
+        "volt.latency_ms": latency_ms,
+        "volt.tokens.input": int(total_in),
+        "volt.tokens.output": int(total_out),
+        "volt.finish_reason": finish_reason,
+    })
+    coord_stack.close()
 
     return JSONResponse(response_payload, headers=headers)
