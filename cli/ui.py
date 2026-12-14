@@ -407,6 +407,9 @@ def print_final_report(report: Dict[str, Any]) -> None:
         print(f"  {slate('Modified Files:')} {', '.join(mods)}")
     if report.get("checkpoint_id"):
         print(f"  {slate('Checkpoint:')}     {report['checkpoint_id']} (use 'volt rollback' to undo agent edits)")
+    if status in ("failed", "partial", "cancelled") and report.get("final_answer"):
+        label = red("Error:") if status == "failed" else yellow("Note:")
+        print(f"  {label} {report['final_answer']}")
 
     icon = ch["ok"] if status == "completed" else ch["arrow"]
     print_task_divider(f"{icon} Task {status.title()} ({dur:.2f}s) · Ready for Next Task", style="task")
