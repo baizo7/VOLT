@@ -79,3 +79,19 @@ def test_cmd_serve_and_doctor(capsys, monkeypatch):
     out = capsys.readouterr().out
     assert "Ollama" in out
     assert "Local Daemon" in out
+
+
+def test_cli_help_and_agent_help_no_format_error(capsys):
+    from cli.main import main
+
+    with patch("sys.argv", ["volt", "-h"]):
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 0
+    assert "serve" in capsys.readouterr().out
+
+    with patch("sys.argv", ["volt", "agent", "-h"]):
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 0
+    assert "--local" in capsys.readouterr().out

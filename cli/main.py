@@ -1840,7 +1840,7 @@ def main() -> int:
     p_agent.add_argument("--read-only", action="store_true", help="Run in read-only inspection mode")
     p_agent.add_argument("--auto-edit", action="store_true", help="Automatically approve workspace file edits")
     p_agent.add_argument("--trusted", action="store_true", help="Trusted workspace mode")
-    p_agent.add_argument("--local", action="store_true", help="100% local-only mode (Ollama/LM Studio/vLLM/local daemon; zero cloud calls)")
+    p_agent.add_argument("--local", action="store_true", help="Fully local-only mode (Ollama/LM Studio/vLLM/local daemon; zero cloud calls)")
     p_agent.add_argument("--hybrid", action="store_true", help="Hybrid mode: fail over to local runtime when offline or handling sensitive files")
     p_agent.add_argument("--local-url", help="Custom local OpenAI-compatible URL (e.g. http://127.0.0.1:11434/v1)")
     p_agent.add_argument("--model", default="VOLT-AI", help="Model or specialist (default: VOLT-AI)")
@@ -1899,7 +1899,7 @@ def main() -> int:
     subparsers.add_parser("doctor", help="Diagnose local environment, tools, git, and server health")
 
     # serve (local background proxy daemon)
-    p_serve = subparsers.add_parser("serve", help="Manage 100% local VOLT background proxy daemon (localhost:8000)")
+    p_serve = subparsers.add_parser("serve", help="Manage fully local VOLT background proxy daemon (localhost:8000)")
     p_serve.add_argument("serve_action", nargs="?", choices=["start", "stop", "status"], default="status", help="Action: start | stop | status")
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_serve.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
