@@ -185,11 +185,19 @@ LOGIN_HTML = """<!DOCTYPE html>
               <span id="admin-arrow">▼</span>
             </button>
             <div id="admin-login-drawer" class="hidden mt-3 p-3 rounded-xl bg-surface-950/80 border border-surface-700 text-left space-y-2.5">
-              <label class="block text-[10px] uppercase font-bold text-violet-400 tracking-wider">Admin Secret Key</label>
-              <input type="password" id="admin-key-input" placeholder="Enter VOLT_ADMIN_KEY..." class="w-full bg-surface-900 border border-surface-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-violet-500 font-mono">
-              <button onclick="handleAdminLogin()" class="w-full py-2 bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold rounded-lg transition shadow-sm">
-                Unlock Admin Console
+              <label class="block text-[10px] uppercase font-bold text-violet-400 tracking-wider">Administrator Email & Password</label>
+              <input type="email" id="admin-email-input" placeholder="Admin email..." class="w-full bg-surface-900 border border-surface-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-violet-500 font-mono">
+              <input type="password" id="admin-password-input" placeholder="Admin password..." class="w-full bg-surface-900 border border-surface-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-violet-500 font-mono">
+              <button onclick="handleAdminCredentialLogin()" class="w-full py-2 bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold rounded-lg transition shadow-sm">
+                Sign In as Administrator
               </button>
+              <div class="pt-2 border-t border-surface-800 space-y-2">
+                <label class="block text-[10px] uppercase font-bold text-slate-400 tracking-wider">Or Admin Secret Key</label>
+                <input type="password" id="admin-key-input" placeholder="Enter VOLT_ADMIN_KEY..." class="w-full bg-surface-900 border border-surface-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-violet-500 font-mono">
+                <button onclick="handleAdminLogin()" class="w-full py-1.5 bg-surface-800 hover:bg-surface-700 text-slate-200 text-xs font-semibold rounded-lg transition border border-surface-700">
+                  Unlock with Key
+                </button>
+              </div>
             </div>
           </div>
 
@@ -344,6 +352,31 @@ LOGIN_HTML = """<!DOCTYPE html>
         }
       } catch(err) {
         showAlert("Connection error: " + err, true);
+      }
+    }
+
+    // Administrator Email + Password Login
+    async function handleAdminCredentialLogin() {
+      const email = document.getElementById('admin-email-input').value.trim();
+      const password = document.getElementById('admin-password-input').value;
+      if (!email || !password) {
+        showAlert("Please enter administrator email and password", true);
+        return;
+      }
+      try {
+        const res = await fetch("/api/auth/admin/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email, password })
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          saveSessionAndRedirect(data);
+        } else {
+          showAlert(data.error || "Invalid administrator credentials", true);
+        }
+      } catch(err) {
+        showAlert("Error connecting to admin auth: " + err, true);
       }
     }
 

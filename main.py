@@ -79,6 +79,7 @@ from app.router import resolve_dynamic_route, select_optimal_model
 from app.routing import load_routes
 from app.routing import resolve_route as _resolve_route
 from app.security import (
+    ADMIN_LOGIN_EMAIL,
     SECRET_PATTERNS,
     check_admin_auth,
     check_auth,
@@ -88,6 +89,7 @@ from app.security import (
     scrub_json,
     scrub_record,
     scrub_text,
+    verify_admin_credentials,
 )
 from app.storage import (
     check_health,
@@ -360,10 +362,12 @@ app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, custom_rate_limit_handler)
 app.add_middleware(SlowAPIMiddleware)
 
+_allowed_origins_raw = os.environ.get("ALLOWED_ORIGINS", "").strip()
+_allowed_origins = [o.strip() for o in _allowed_origins_raw.split(",") if o.strip()] if _allowed_origins_raw else ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_allowed_origins,
+    allow_credentials=(_allowed_origins != ["*"]),
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=[
@@ -2021,12 +2025,8 @@ async def google_verify_endpoint(request: Request):
         return JSONResponse({"ok": False, "error": "Unable to verify Google credential or extract email"}, status_code=401)
 
     # Determine user role
-    admin_emails = [e.strip().lower() for e in os.environ.get("ADMIN_EMAILS", "sanjai@example.com,admin@volt.ai").split(",") if e.strip()]
-    configured_admin = os.environ.get("ADMIN_EMAIL", "").strip().lower()
-    if configured_admin:
-        admin_emails.append(configured_admin)
-
-    role = "admin" if email.lower() in admin_emails else "developer"
+    expected_admin = os.environ.get("ADMIN_LOGIN_EMAIL", ADMIN_LOGIN_EMAIL).strip().lower()
+    role = "admin" if email.lower() == expected_admin else "developer"
 
     # Upsert user into database
     user = await upsert_google_user(
@@ -2058,9 +2058,56 @@ async def google_verify_endpoint(request: Request):
         key="volt_session",
         value=session["token"],
         max_age=30 * 86400,
-        httponly=False,
+        httponly=True,
         samesite="lax",
         path="/"
+    )
+    return res
+
+
+@app.post("/api/auth/admin/login")
+async def admin_login_endpoint(request: Request):
+    """Authenticate administrator strictly via email and PBKDF2-verified password."""
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:
+        pass
+
+    email = (body.get("email") or "").strip().lower()
+    password = body.get("password") or ""
+    if not verify_admin_credentials(email, password):
+        return JSONResponse({"ok": False, "error": "Invalid administrator credentials"}, status_code=401)
+
+    user = await upsert_google_user(
+        pool=pool,
+        email=email,
+        name="Administrator",
+        google_id=f"admin-{hash_api_key(email)}",
+        picture="",
+        role="admin",
+        metadata={"provider": "admin_credentials"},
+    )
+    session = await create_user_session(
+        pool=pool,
+        user_id=user["id"],
+        email=user["email"],
+        name=user["name"],
+        role="admin",
+    )
+    res = JSONResponse({
+        "ok": True,
+        "user": user,
+        "token": session["token"],
+        "redirect_url": "/dashboard",
+    })
+    res.set_cookie(
+        key="volt_session",
+        value=session["token"],
+        max_age=30 * 86400,
+        httponly=True,
+        samesite="lax",
+        path="/",
     )
     return res
 
@@ -2069,8 +2116,11 @@ async def google_verify_endpoint(request: Request):
 async def demo_login_endpoint(request: Request):
     """
     Developer Sign-In (demo / instant account creation).
-    Saves user to PostgreSQL users table and creates an authenticated session.
+    Disabled in production unless ENABLE_DEMO_LOGIN=1. Never grants admin role.
     """
+    if os.environ.get("ENV", "").lower() == "production" and os.environ.get("ENABLE_DEMO_LOGIN", "").lower() not in ("1", "true"):
+        return JSONResponse({"ok": False, "error": "Demo login is disabled in production"}, status_code=403)
+
     body = {}
     try:
         body = await request.json()
@@ -2081,12 +2131,8 @@ async def demo_login_endpoint(request: Request):
     name = (body.get("name") or email.split("@")[0]).strip()
     picture = body.get("picture") or "https://lh3.googleusercontent.com/a/default-user"
 
-    admin_emails = [e.strip().lower() for e in os.environ.get("ADMIN_EMAILS", "sanjai@example.com,admin@volt.ai").split(",") if e.strip()]
-    configured_admin = os.environ.get("ADMIN_EMAIL", "").strip().lower()
-    if configured_admin:
-        admin_emails.append(configured_admin)
-
-    role = "admin" if email in admin_emails else "developer"
+    # Security: Demo login never grants administrator privileges
+    role = "developer"
 
     user = await upsert_google_user(
         pool=pool,
@@ -2103,7 +2149,7 @@ async def demo_login_endpoint(request: Request):
         user_id=user["id"],
         email=user["email"],
         name=user["name"],
-        role=user["role"],
+        role=role,
     )
 
     res = JSONResponse({
@@ -2116,7 +2162,7 @@ async def demo_login_endpoint(request: Request):
         key="volt_session",
         value=session["token"],
         max_age=30 * 86400,
-        httponly=False,
+        httponly=True,
         samesite="lax",
         path="/"
     )

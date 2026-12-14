@@ -195,3 +195,45 @@ async def test_repeat_login_updates_last_login_timestamp():
     assert u2["created_at"] == first_created
     assert u2["name"] == "Sanjai V2"
     assert u2["picture"] == "pic2.png"
+
+
+@pytest.mark.asyncio
+async def test_demo_login_cannot_escalate_to_admin_and_disabled_in_prod(async_client, monkeypatch):
+    """Demo login must never grant admin role and must be blocked in production."""
+    resp = await async_client.post("/api/auth/demo-login", json={"email": "sanjaidhonicsk@gmail.com"})
+    assert resp.status_code == 200
+    assert resp.json()["user"]["role"] == "developer"
+
+    monkeypatch.setenv("ENV", "production")
+    resp_prod = await async_client.post("/api/auth/demo-login", json={"email": "dev@volt.ai"})
+    assert resp_prod.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_admin_credential_login_enforced(async_client):
+    """Only exact admin email + password grants admin session and admin endpoint access."""
+    bad_pw = await async_client.post("/api/auth/admin/login", json={
+        "email": "sanjaidhonicsk@gmail.com",
+        "password": "wrong-password",
+    })
+    assert bad_pw.status_code == 401
+
+    bad_email = await async_client.post("/api/auth/admin/login", json={
+        "email": "attacker@gmail.com",
+        "password": "baizo@#2005",
+    })
+    assert bad_email.status_code == 401
+
+    good = await async_client.post("/api/auth/admin/login", json={
+        "email": "sanjaidhonicsk@gmail.com",
+        "password": "baizo@#2005",
+    })
+    assert good.status_code == 200
+    data = good.json()
+    assert data["ok"] is True
+    assert data["user"]["role"] == "admin"
+    token = data["token"]
+
+    # Admin session token grants access to admin endpoints
+    users_resp = await async_client.get("/api/users", headers={"Authorization": f"Bearer {token}"})
+    assert users_resp.status_code == 200

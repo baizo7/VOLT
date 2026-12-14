@@ -105,8 +105,8 @@ def check_auth(request: Request) -> bool:
             pass
 
     if not token:
-        if require_auth:
-            logger.error("Authentication required by REQUIRE_AUTH but OBSERVER_AUTH_TOKEN is unset.")
+        if require_auth or os.environ.get("ENV", "").lower() == "production":
+            logger.error("Authentication required but OBSERVER_AUTH_TOKEN is unset.")
             return False
         return True
 
@@ -167,12 +167,49 @@ def hash_api_key(key: Optional[str]) -> str:
     return hashlib.sha256(clean.encode("utf-8")).hexdigest()[:16]
 
 
+ADMIN_LOGIN_EMAIL = os.environ.get("ADMIN_LOGIN_EMAIL", "sanjaidhonicsk@gmail.com").strip().lower()
+DEFAULT_ADMIN_PASSWORD_HASH = "volt_admin_salt_2026:5a4c62da668973ce405dd14125feed909bddff5a87a3c8931dda1fd934494cf6"
+
+
+def verify_admin_credentials(email: str, password: str) -> bool:
+    """Verify administrator email and password using constant-time PBKDF2-SHA256 comparison."""
+    clean_email = (email or "").strip().lower()
+    if not clean_email or not password:
+        return False
+    expected_email = os.environ.get("ADMIN_LOGIN_EMAIL", ADMIN_LOGIN_EMAIL).strip().lower()
+    if not secrets.compare_digest(clean_email, expected_email):
+        return False
+
+    env_pw = os.environ.get("ADMIN_PASSWORD")
+    if env_pw:
+        return secrets.compare_digest(password, env_pw)
+
+    stored_hash = os.environ.get("ADMIN_PASSWORD_HASH", DEFAULT_ADMIN_PASSWORD_HASH)
+    if ":" not in stored_hash:
+        return False
+    salt, expected_hex = stored_hash.split(":", 1)
+    computed_hex = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 200000).hex()
+    return secrets.compare_digest(computed_hex, expected_hex)
+
+
 def check_admin_auth(request: Request) -> bool:
     """
     Verify whether the incoming request has valid Administrator access.
-    Strictly checks against VOLT_ADMIN_KEY, OBSERVER_ADMIN_KEY, or tokens.
-    Only the exact matching key will grant admin access.
+    Checks VOLT_ADMIN_KEY / OBSERVER_ADMIN_KEY tokens OR an authenticated admin
+    session belonging strictly to ADMIN_LOGIN_EMAIL.
     """
+    # Candidate 0: Authenticated admin user session from /api/auth/admin/login
+    sess_token = extract_session_token(request)
+    if sess_token:
+        try:
+            from app.storage import _IN_MEMORY_SESSIONS
+            sess = _IN_MEMORY_SESSIONS.get(sess_token)
+            expected_email = os.environ.get("ADMIN_LOGIN_EMAIL", ADMIN_LOGIN_EMAIL).strip().lower()
+            if sess and sess.get("role") == "admin" and sess.get("email", "").strip().lower() == expected_email:
+                return True
+        except Exception:
+            pass
+
     admin_key = (
         os.environ.get("VOLT_ADMIN_KEY")
         or os.environ.get("VOLT_ADMIN_TOKEN")
