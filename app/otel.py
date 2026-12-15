@@ -244,14 +244,14 @@ class VoltOTelExporter:
                     "resource": {
                         "attributes": _encode_attributes({
                             "service.name": self._service_name(),
-                            "service.version": "2.0.0",
+                            "service.version": "2.0.1",
                             "telemetry.sdk.name": "volt-otel-lite",
                             "telemetry.sdk.language": "python",
                         })
                     },
                     "scopeSpans": [
                         {
-                            "scope": {"name": "volt.ai", "version": "2.0.0"},
+                            "scope": {"name": "volt.ai", "version": "2.0.1"},
                             "spans": spans,
                         }
                     ],

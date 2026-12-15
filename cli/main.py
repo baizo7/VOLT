@@ -19,7 +19,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-VOLT_VERSION = "2.0.0"
+VOLT_VERSION = "2.0.1"
 
 CONFIG_DIR = Path.home() / ".volt-ai"
 LEGACY_CONFIG_DIR = Path.home() / ".ai-observer"

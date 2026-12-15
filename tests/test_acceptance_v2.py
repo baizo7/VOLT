@@ -274,4 +274,5 @@ def test_acceptance_8_backward_compatibility(capsys):
         with pytest.raises(SystemExit) as exc:
             main()
         assert exc.value.code == 0
-    assert "2.0.0" in capsys.readouterr().out
+    from cli.main import VOLT_VERSION
+    assert VOLT_VERSION in capsys.readouterr().out

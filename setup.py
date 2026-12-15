@@ -6,7 +6,7 @@ long_description = (this_directory / "README.md").read_text(encoding="utf-8") if
 
 setup(
     name="volt-ai",
-    version="1.0.0",
+    version="2.0.1",
     description="VOLT-AI: Autonomous Multi-Model AI Coordination, Routing, and Observability Engine",
     long_description=long_description,
     long_description_content_type="text/markdown",
